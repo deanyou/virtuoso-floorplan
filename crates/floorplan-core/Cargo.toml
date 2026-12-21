@@ -12,3 +12,7 @@ sha2 = "0.10"
 [[bin]]
 name = "floorplan-core"
 path = "src/main.rs"
+
+[[example]]
+name = "core_bench"
+path = "examples/core_bench.rs"
