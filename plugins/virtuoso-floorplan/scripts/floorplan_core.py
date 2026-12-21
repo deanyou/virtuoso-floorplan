@@ -5,9 +5,24 @@ from typing import Any
 
 class FloorplanCoreError(RuntimeError): pass
 
+def canonical_bytes(plan: dict[str, Any]) -> bytes:
+    out = f"schema={plan.get('schema','')};"
+    for i in sorted(plan.get("instances", []), key=lambda x: x.get("name", "")):
+        b=i.get("bbox", {}); out += "i|{}|{:.6f}|{:.6f}|{:.6f}|{:.6f}|{};".format(i.get("name", ""), float(b.get("x",0)), float(b.get("y",0)), float(b.get("width",0)), float(b.get("height",0)), i.get("orientation", "R0"))
+    for n in sorted(plan.get("nets", []), key=lambda x: x.get("name", "")):
+        out += f"n|{n.get('name','')}|" + ''.join(f"{float(p.get('x',0)):.6f},{float(p.get('y',0)):.6f};" for p in n.get("points", []))
+    return out.encode()
+
 def base_fingerprint(plan: dict[str, Any]) -> str:
-    payload = json.dumps(plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
+    return "sha256:" + hashlib.sha256(canonical_bytes(plan)).hexdigest()
+
+def invalid_geometry(plan: dict[str, Any]) -> list[str]:
+    bad=[]
+    for i in plan.get("instances", []):
+        b=i.get("bbox", {})
+        vals=[b.get(k) for k in ("x","y","width","height")]
+        if any(not isinstance(v,(int,float)) or v != v or v in (float("inf"),float("-inf")) for v in vals) or b.get("width",0)<0 or b.get("height",0)<0: bad.append("instance:"+i.get("name",""))
+    return sorted(bad)
 
 def _evidence(plan: dict, result: dict, backend: str, fallback: bool, error: str | None = None) -> dict:
     return {"schema":"evidence-v1", "backend":backend, "fallback":fallback,
