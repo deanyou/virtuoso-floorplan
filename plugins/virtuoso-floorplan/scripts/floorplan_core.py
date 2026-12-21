@@ -8,9 +8,9 @@ class FloorplanCoreError(RuntimeError): pass
 def canonical_bytes(plan: dict[str, Any]) -> bytes:
     out = f"schema={plan.get('schema','')};"
     for i in sorted(plan.get("instances", []), key=lambda x: x.get("name", "")):
-        b=i.get("bbox", {}); out += "i|{}|{:.6f}|{:.6f}|{:.6f}|{:.6f}|{};".format(i.get("name", ""), float(b.get("x",0)), float(b.get("y",0)), float(b.get("width",0)), float(b.get("height",0)), i.get("orientation", "R0"))
+        b=i.get("bbox", {}); out += "i|{}|{}|{}|{}|{}|{};".format(i.get("name", ""), round(float(b.get("x",0))*1000000), round(float(b.get("y",0))*1000000), round(float(b.get("width",0))*1000000), round(float(b.get("height",0))*1000000), i.get("orientation", "R0"))
     for n in sorted(plan.get("nets", []), key=lambda x: x.get("name", "")):
-        out += f"n|{n.get('name','')}|" + ''.join(f"{float(p.get('x',0)):.6f},{float(p.get('y',0)):.6f};" for p in n.get("points", []))
+        out += f"n|{n.get('name','')}|" + ''.join(f"{round(float(p.get('x',0))*1000000)},{round(float(p.get('y',0))*1000000)};" for p in n.get("points", []))
     return out.encode()
 
 def base_fingerprint(plan: dict[str, Any]) -> str:
