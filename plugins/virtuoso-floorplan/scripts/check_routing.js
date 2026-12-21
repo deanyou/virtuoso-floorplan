@@ -1,8 +1,16 @@
 "use strict";
 // Generic recursive cross-hierarchy routing & configurable DRC pre-checker.
 const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
 const path = require("node:path");
 const { loadWorkspace } = require("./engine.js");
+
+
+function rustGeometryAudit(input, binary = process.env.FLOORPLAN_CORE_BIN || "floorplan-core") {
+  const r = spawnSync(binary, [], { input: JSON.stringify({ schema: "routing-input-v1", ...input }), encoding: "utf8", timeout: 30000 });
+  if (r.error || r.status !== 0) return { available: false, error: String(r.error || r.stderr || "rust checker failed") };
+  try { return { available: true, ...JSON.parse(r.stdout) }; } catch (e) { return { available: false, error: String(e) }; }
+}
 
 const DEFAULT_RULES = {
   minWidth: { M1: 0.20, M2: 0.24, M3: 0.24, M4: 0.28, M5: 0.36, M6: 1.50 },
@@ -422,4 +430,4 @@ if (require.main === module) {
   if (!result.ok) process.exit(1);
 }
 
-module.exports = { auditWorkspace, loadRules };
+module.exports = { auditWorkspace, loadRules, rustGeometryAudit };
