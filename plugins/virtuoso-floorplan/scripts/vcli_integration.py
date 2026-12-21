@@ -24,3 +24,24 @@ def verify_plan_evidence(plan: dict[str, Any], evidence: dict[str, Any]) -> dict
     }
     return {"schema":"verify-v1", "verified":all(checks.values()), "checks":checks,
             "base_fingerprint":expected, "evidence_backend":evidence.get("backend")}
+
+def router_preflight_with_calibration(plan, calibration_path=None, **kwargs):
+    """Load persisted calibration before the read-only Router preflight."""
+    import json, os
+    threshold=None
+    if calibration_path:
+        try:
+            with open(calibration_path, encoding='utf-8') as f:
+                value=json.load(f).get('threshold')
+            if isinstance(value,(int,float)) and 0.05 <= value <= 0.5:
+                threshold=value
+        except (OSError, ValueError, TypeError):
+            threshold=None
+    env=dict(os.environ)
+    if threshold is not None: env['FLOORPLAN_DENSITY_THRESHOLD']=str(threshold)
+    old=os.environ.get('FLOORPLAN_DENSITY_THRESHOLD')
+    if threshold is not None: os.environ['FLOORPLAN_DENSITY_THRESHOLD']=str(threshold)
+    try: return router_preflight(plan, **kwargs)
+    finally:
+        if old is None: os.environ.pop('FLOORPLAN_DENSITY_THRESHOLD',None)
+        else: os.environ['FLOORPLAN_DENSITY_THRESHOLD']=old
