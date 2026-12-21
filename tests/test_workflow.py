@@ -418,6 +418,9 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(proc_bad.returncode, 0)
         bad_audit = json.loads(proc_bad.stdout)
         self.assertGreater(bad_audit["counts"]["devicePlateShort"], 0)
+        if os.environ.get("FLOORPLAN_CORE_BIN"):
+            self.assertEqual(bad_audit["connectivityBackend"], "rust")
+            self.assertIn("device_plate_short", [v["type"] for v in bad_audit["violations"]])
 
         # 4b. Clean routing: same-net M5 (INP) bridging MINUS plates + same-net M6 (OUTP) bridging PLUS plates -> 0 violations!
         fp_lib.save_js_object(self.work / "dist/routing-plan.js", "ROUTING_PLAN", {

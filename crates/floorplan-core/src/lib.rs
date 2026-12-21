@@ -57,6 +57,17 @@ pub fn check_routing(input:&RoutingInput)->RoutingReport {
  for m in &input.metals { if let Some(min)=input.rules.min_width.get(&m.layer) { if m.width<*min { f.push(RoutingFinding{kind:"min_width".into(),layer:m.layer.clone(),net:m.net.clone(),other_net:None}); } } }
  for i in 0..input.metals.len(){ for j in i+1..input.metals.len(){ let a=&input.metals[i]; let b=&input.metals[j]; if a.layer==b.layer && a.net!=b.net { if a.bbox.overlap(&b.bbox)>0.0 { f.push(RoutingFinding{kind:if a.hierarchy!=b.hierarchy{"hierarchy_short".into()}else{"short".into()},layer:a.layer.clone(),net:a.net.clone(),other_net:Some(b.net.clone())}); } else if let Some(min)=input.rules.min_spacing.get(&a.layer) { if a.bbox.spacing(&b.bbox)<*min { f.push(RoutingFinding{kind:"spacing".into(),layer:a.layer.clone(),net:a.net.clone(),other_net:Some(b.net.clone())}); } } } } }
  for net in &input.expected_nets { if !input.metals.iter().any(|m|&m.net==net) { f.push(RoutingFinding{kind:"open_net".into(),layer:"".into(),net:net.clone(),other_net:None}); } let nodes:Vec<String>=input.metals.iter().filter(|m|&m.net==net).map(|m|m.hierarchy.clone()).collect(); if nodes.len()>1 { let mut reached=std::collections::HashSet::new(); reached.insert(nodes[0].clone()); loop { let before=reached.len(); for e in &input.edges { if &e.net==net && (reached.contains(&e.a)||reached.contains(&e.b)){reached.insert(e.a.clone());reached.insert(e.b.clone());} } if reached.len()==before{break;} } if reached.len()<nodes.len(){f.push(RoutingFinding{kind:"floating_drop".into(),layer:"".into(),net:net.clone(),other_net:None});} } }
- for v in &input.vias { if let Some(encl)=input.rules.via_enclosure.get(&v.layer) { if !input.metals.iter().any(|m|m.net==v.net && m.bbox.x<=v.bbox.x-encl && m.bbox.y<=v.bbox.y-encl && m.bbox.right()>=v.bbox.right()+encl && m.bbox.top()>=v.bbox.top()+encl) { f.push(RoutingFinding{kind:"via_enclosure".into(),layer:v.layer.clone(),net:v.net.clone(),other_net:None}); } } }
+ for v in &input.vias {
+    let Some(encl) = input.rules.via_enclosure.get(&v.layer) else {continue};
+    let covers = |m:&Metal| m.net==v.net && m.bbox.x<=v.bbox.x-encl &&
+        m.bbox.y<=v.bbox.y-encl && m.bbox.right()>=v.bbox.right()+encl &&
+        m.bbox.top()>=v.bbox.top()+encl;
+    let covered = match v.layer.strip_prefix("VIA") {
+        Some(ids) if ids.len()==2 && ids.bytes().all(|c|c.is_ascii_digit()) =>
+            ids.chars().all(|id| input.metals.iter().any(|m|m.layer==format!("M{id}") && covers(m))),
+        _ => input.metals.iter().any(covers),
+    };
+    if !covered {f.push(RoutingFinding{kind:"via_enclosure".into(),layer:v.layer.clone(),net:v.net.clone(),other_net:None});}
+ }
  RoutingReport{schema:"routing-evidence-v1".into(),findings:f,checked_metals:input.metals.len()}
 }

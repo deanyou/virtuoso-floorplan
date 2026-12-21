@@ -15,6 +15,3 @@ for tile in range(100):
   dx=(tile%10)*0.12; dy=(tile//10)*0.12
   for name,x,y,w,h in items: out.append({'name':f'{name}:t{tile}','bbox':{'x':x+dx,'y':y+dy,'width':w,'height':h},'orientation':'R0'})
 plan={'schema':'layout-plan-v1','source':'plugins/virtuoso-floorplan/examples/demo/routing-plan.json','instances':out,'nets':[]}
-Path('benchmarks/fixtures').mkdir(parents=True,exist_ok=True)
-Path('benchmarks/fixtures/demo-routing-overlap-100x.json').write_text(json.dumps(plan,separators=(',',':'))+'\n')
-print(json.dumps({'source_primitives':len(items),'instances':len(out),'fixture':'benchmarks/fixtures/demo-routing-overlap-100x.json'}))

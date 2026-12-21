@@ -191,6 +191,78 @@ function auditWorkspace(workDir, rulesPath, targetMaster) {
   const violations = [];
   const counts = { width: 0, short: 0, spacing: 0, viaSpacing: 0, crossHierarchyShort: 0, devicePlateShort: 0, openNet: 0, floatingDrop: 0, importedInternal: 0 };
 
+  // 4. Top-level net connectivity (open islands & floating wire drops)
+  const topRt = routingPlan?.masters?.[rootNode.master] || {};
+    const netWires = new Map();
+    const netVias = new Map();
+    const netPorts = new Map();
+    const netBoxes = new Map();
+    for (const child of rootNode.children || []) {
+      if (child.w <= 0 || child.h <= 0) continue;
+      const box = [child.x, child.y, child.x + child.w, child.y + child.h];
+      for (const n of Object.values(child.spec?.nets || {})) {
+        if (!n) continue;
+        if (!netBoxes.has(n)) netBoxes.set(n, []);
+        netBoxes.get(n).push(box);
+      }
+    }
+    for (const gr of topRt.guardRings || []) {
+      if (!gr.net || !gr.outer) continue;
+      if (!netBoxes.has(gr.net)) netBoxes.set(gr.net, []);
+      netBoxes.get(gr.net).push(gr.outer);
+    }
+    for (const p of topRt.ports || []) {
+      if (!p.net) continue;
+      if (!netPorts.has(p.net)) netPorts.set(p.net, []);
+      netPorts.get(p.net).push([p.x, p.y]);
+    }
+    for (const seg of topRt.wires || []) {
+      const [layer, net, x0, y0, x1, y1, width, role = "sig"] = seg;
+      if (!net || net === "IMPORTED") continue;
+      const hw = width * 0.5;
+      const rect = [Math.min(x0, x1) - hw, Math.min(y0, y1) - hw, Math.max(x0, x1) + hw, Math.max(y0, y1) + hw];
+      if (!netWires.has(net)) netWires.set(net, []);
+      netWires.get(net).push({ layer, x0, y0, x1, y1, width, role, rect });
+    }
+    for (const v of topRt.vias || []) {
+      const [vtype, net, vx, vy, vszRaw] = v;
+      if (!net || net === "IMPORTED") continue;
+      const m = /^VIA(\d+)(\d+)$/i.exec(String(vtype || ""));
+      const layers = m ? [`M${m[1]}`, `M${m[2]}`] : [];
+      if (!netVias.has(net)) netVias.set(net, []);
+      netVias.get(net).push({ vtype, x: vx, y: vy, size: Number.isFinite(vszRaw) ? vszRaw : 0.36, layers });
+    }
+    const POWER_NETS = new Set(["VDD", "GND", "VSS", "AVDD", "AVSS", "DVDD", "DVSS"]);
+
+    let native = null;
+    if (process.env.FLOORPLAN_CORE_BIN) {
+      const bounds = model.localBox(rootNode);
+      const nets = [];
+      for (const [net, list] of netWires) {
+        if (POWER_NETS.has(net)) continue;
+        const wires = list.map(w => ({...w, ends:[[w.x0,w.y0],[w.x1,w.y1]]}));
+        for (const m of metals) {
+          if (m.net === net && m.source !== rootNode.id)
+            wires.push({...m, ends:[]});
+        }
+        const cuts = [...(netVias.get(net) || [])];
+        for (const v of vias) {
+          if (v.net !== net || v.source === rootNode.id) continue;
+          const match = /^VIA(\d+)(\d+)$/i.exec(v.vtype);
+          if (match) cuts.push({...v, size:v.size ?? 0.36, layers:["M"+match[1],"M"+match[2]]});
+        }
+        nets.push({net, top:list.length, wires, vias:cuts,
+          ports:netPorts.get(net)||[], boxes:netBoxes.get(net)||[]});
+      }
+      const r = rustGeometryAudit({schema:"workspace-routing-v1", tol, metals, nets,
+        bounds:[bounds.x,bounds.y,bounds.x+bounds.w,bounds.y+bounds.h]});
+      if (r.available && r.schema === "workspace-evidence-v1" &&
+          [r.plates,r.opens,r.drops].every(x => Number.isSafeInteger(x) && x >= 0) &&
+          Array.isArray(r.findings) && r.findings.length === Math.min(100,r.plates+r.opens+r.drops) &&
+          r.findings.every(f => ["device_plate_short","open_net","floating_drop"].includes(f?.type))) {
+        native = r;
+      } else console.error("Rust workspace audit unavailable, using JS");
+    }
   // 1. Minimum metal width
   for (const m of metals) {
     const minW = rules.minWidth[m.layer];
@@ -221,6 +293,7 @@ function auditWorkspace(workDir, rulesPath, targetMaster) {
         if (g < -tol) {
           const isImportedInternal = a.source === b.source && (a.net.endsWith("/IMPORTED") || b.net.endsWith("/IMPORTED"));
           if (isImportedInternal) { counts.importedInternal++; continue; }
+          if (native && (a.role === "device_plate" || b.role === "device_plate")) continue;
           counts.short++;
           if (a.role === "device_plate" || b.role === "device_plate") counts.devicePlateShort++;
           else if (a.source !== b.source) counts.crossHierarchyShort++;
@@ -271,50 +344,13 @@ function auditWorkspace(workDir, rulesPath, targetMaster) {
     }
   }
 
-  // 4. Top-level net connectivity (open islands & floating wire drops)
-  const topRt = routingPlan?.masters?.[rootNode.master];
-  if (topRt && (topRt.wires || []).length) {
-    const netWires = new Map();
-    const netVias = new Map();
-    const netPorts = new Map();
-    const netBoxes = new Map();
-    for (const child of rootNode.children || []) {
-      if (child.w <= 0 || child.h <= 0) continue;
-      const box = [child.x, child.y, child.x + child.w, child.y + child.h];
-      for (const n of Object.values(child.spec?.nets || {})) {
-        if (!n) continue;
-        if (!netBoxes.has(n)) netBoxes.set(n, []);
-        netBoxes.get(n).push(box);
-      }
-    }
-    for (const gr of topRt.guardRings || []) {
-      if (!gr.net || !gr.outer) continue;
-      if (!netBoxes.has(gr.net)) netBoxes.set(gr.net, []);
-      netBoxes.get(gr.net).push(gr.outer);
-    }
-    for (const p of topRt.ports || []) {
-      if (!p.net) continue;
-      if (!netPorts.has(p.net)) netPorts.set(p.net, []);
-      netPorts.get(p.net).push([p.x, p.y]);
-    }
-    for (const seg of topRt.wires || []) {
-      const [layer, net, x0, y0, x1, y1, width, role = "sig"] = seg;
-      if (!net || net === "IMPORTED") continue;
-      const hw = width * 0.5;
-      const rect = [Math.min(x0, x1) - hw, Math.min(y0, y1) - hw, Math.max(x0, x1) + hw, Math.max(y0, y1) + hw];
-      if (!netWires.has(net)) netWires.set(net, []);
-      netWires.get(net).push({ layer, x0, y0, x1, y1, width, role, rect });
-    }
-    for (const v of topRt.vias || []) {
-      const [vtype, net, vx, vy, vszRaw] = v;
-      if (!net || net === "IMPORTED") continue;
-      const m = /^VIA(\d+)(\d+)$/i.exec(String(vtype || ""));
-      const layers = m ? [`M${m[1]}`, `M${m[2]}`] : [];
-      if (!netVias.has(net)) netVias.set(net, []);
-      netVias.get(net).push({ vtype, x: vx, y: vy, size: Number.isFinite(vszRaw) ? vszRaw : 0.36, layers });
-    }
-    const POWER_NETS = new Set(["VDD", "GND", "VSS", "AVDD", "AVSS", "DVDD", "DVSS"]);
-    for (const [net, wlist] of netWires.entries()) {
+    if (native) {
+      counts.short += native.plates;
+      counts.devicePlateShort = native.plates;
+      counts.openNet = native.opens;
+      counts.floatingDrop = native.drops;
+      violations.push(...native.findings.slice(0,100-violations.length));
+    } else for (const [net, wlist] of netWires.entries()) {
       const vlist = netVias.get(net) || [];
       const plist = netPorts.get(net) || [];
       const blist = netBoxes.get(net) || [];
@@ -397,10 +433,9 @@ function auditWorkspace(workDir, rulesPath, targetMaster) {
         }
       }
     }
-  }
-
-  const totalViolations = counts.width + counts.short + counts.spacing + counts.viaSpacing + counts.openNet + counts.floatingDrop;
+    const totalViolations = counts.width + counts.short + counts.spacing + counts.viaSpacing + counts.openNet + counts.floatingDrop;
   return {
+    connectivityBackend: native ? "rust" : "js",
     ok: totalViolations === 0,
     root: rootNode.master,
     routedMasters: Object.keys(routingPlan.masters || {}).length,
@@ -430,4 +465,4 @@ if (require.main === module) {
   if (!result.ok) process.exit(1);
 }
 
-module.exports = { auditWorkspace, loadRules, rustGeometryAudit };
+module.exports = { auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };
