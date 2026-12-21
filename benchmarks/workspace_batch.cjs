@@ -8,14 +8,15 @@ async function run() {
     i%2 ? [work, null, "demo/input_pair"] : [work]);
   process.env.FLOORPLAN_CORE_BIN = binary;
   const single = () => jobs.map(args => auditWorkspace(...args));
-  const batch = () => auditBatch(jobs);
+  const batch = () => auditBatch(jobs, null);
+  const cached = () => auditBatch(jobs);
   const reference = single();
   assert(reference.every(x => x.connectivityBackend === "rust"));
   assert.notEqual(reference[0].root, reference[1].root);
   assert.deepEqual(await batch(), reference);
-  const times = {single:[], batch:[]};
+  const times = {single:[], batch:[], cached:[]};
   for (let i=0; i<5; i++) {
-    for (const fn of i%2 ? [batch,single] : [single,batch]) {
+    for (const fn of i%2 ? [cached,batch,single] : [single,batch,cached]) {
       const start = performance.now();
       const results = await fn();
       times[fn.name].push(performance.now()-start);

@@ -77,9 +77,86 @@ function resolveNet(localNet, netMap, prefix) {
   return prefix ? `${prefix}/${localNet}` : localNet;
 }
 
-function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix, outMetals, outVias) {
+// One workspace per cache. Model or placement changes invalidate every transform.
+// Routing edits invalidate only targets whose flattened dependencies changed.
+function createAuditCache() {
+  return {pieces:new Map(), reports:new Map(), stats:{hits:0, reused:0, built:0, resets:0}};
+}
+
+function remember(map, key, value, limit) {
+  if (!map.has(key) && map.size >= limit) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+function snapshot(dist, files) {
+  const h = require("node:crypto").createHash("sha256");
+  for (const file of files) {
+    try {
+      const bytes = fs.readFileSync(path.join(dist,file));
+      h.update(String(bytes.length)+":").update(bytes);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+      h.update("-");
+    }
+  }
+  return h.digest("hex");
+}
+
+function* cachedSteps(args, cache, binary) {
+  if (!cache) return yield* workspaceSteps(...args);
+  const [work, rules, master] = args;
+  const dist = path.resolve(work, "dist");
+  const files = ["design","initial-plan","reviewed-placement","geometry","shared-layout",
+    "placement-review","physical-layout","physical-plan"].map(x=>x+".js");
+  const modelKey = JSON.stringify([dist,snapshot(dist,files)]);
+  if (cache.modelKey !== modelKey) {
+    cache.modelKey = modelKey;
+    cache.loaded = null;
+    cache.pieces.clear();
+    cache.reports.clear();
+    cache.stats.resets++;
+  }
+  function binaryVersion() {
+    if (!binary) return null;
+    const stat = fs.statSync(binary, {throwIfNoEntry:false, bigint:true});
+    return stat ? String(stat.ino)+"/"+stat.ctimeNs : null;
+  }
+  const version = binaryVersion();
+  const inputs = () => JSON.stringify([snapshot(dist,["routing-plan.js","pcell-calibration.json"]),
+    loadRules(rules,dist),binary || "",binaryVersion()]);
+  const key = inputs();
+  const slot = master || "";
+  const prior = cache.reports.get(slot);
+  const reusable = !binary || path.isAbsolute(binary) && fs.existsSync(binary);
+  if (reusable && prior?.key === key) {
+    cache.stats.hits++;
+    return structuredClone(prior.result);
+  }
+  // A routing file edit outside this target can reuse its previous report.
+  const context = {owner:cache,binaryVersion:version,pieces:cache.pieces,stats:cache.stats,prior:reusable ? prior : null};
+  const result = yield* workspaceSteps(work,rules,master,context);
+  if (JSON.stringify([dist,snapshot(dist,files)]) !== modelKey) {
+    cache.modelKey = null;
+    return result;
+  }
+  if (reusable && result.connectivityBackend === (binary ? "rust" : "js") &&
+      inputs() === key) {
+    remember(cache.reports,slot,{key,dependencies:context.dependencies,result:structuredClone(result)},64);
+  }
+  return result;
+}
+
+function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix, outMetals, outVias, cache) {
   const rt = routingPlan?.masters?.[node.master];
-  if (rt) {
+  const slot = JSON.stringify([node.master, node.id, prefix]);
+  const key = cache && JSON.stringify([rt, tx, ty, outerO, netMap]);
+  const piece = cache?.pieces.get(slot);
+  if (piece && piece.key === key) {
+    cache.stats.reused++;
+    for (const m of piece.metals) outMetals.push(m);
+    for (const v of piece.vias) outVias.push(v);
+  } else if (rt) {
+    const startM = outMetals.length, startV = outVias.length;
     for (const seg of rt.wires || []) {
       const [layer, localNet, x0, y0, x1, y1, width, role = "sig"] = seg;
       const hw = width * 0.5;
@@ -109,6 +186,10 @@ function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix
         source: prefix || node.id
       });
     }
+    if (cache) {
+      cache.stats.built++;
+      remember(cache.pieces,slot,{key,metals:outMetals.slice(startM),vias:outVias.slice(startV)},2048);
+    }
   }
   if (node.hard || !node.children.length) return;
   for (const child of node.children) {
@@ -125,7 +206,7 @@ function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix
       childNetMap[pin] = resolveNet(parentLocalNet, netMap, prefix);
     }
     const childPrefix = prefix ? `${prefix}/${child.id}` : child.id;
-    flattenRouting(model, routingPlan, child, tx + dx, ty + dy, childO, childNetMap, childPrefix, outMetals, outVias);
+    flattenRouting(model, routingPlan, child, tx + dx, ty + dy, childO, childNetMap, childPrefix, outMetals, outVias, cache);
   }
 }
 
@@ -136,9 +217,20 @@ function auditWorkspace(...args) {
   return step.done ? step.value : audit.next(rustGeometryAudit(step.value)).value;
 }
 
-async function auditBatch(requests) {
+async function auditBatch(requests, cache = createAuditCache()) {
+  // Concurrent batches must never publish into another workspace's cache.
+  if (cache?.busy) return runBatch(requests, createAuditCache());
+  if (cache) cache.busy = true;
+  try {
+    return await runBatch(requests, cache);
+  } finally {
+    if (cache) cache.busy = false;
+  }
+}
+
+async function runBatch(requests, cache) {
   const binary = process.env.FLOORPLAN_CORE_BIN;
-  if (!binary) return requests.map(args => auditWorkspace(...args));
+  if (!binary) return requests.map(args => cachedSteps(args,cache,binary).next().value);
   const child = require("node:child_process").spawn(binary, ["--workspace-worker"],
     {stdio:["pipe","pipe","ignore"]});
   const reader = require("node:readline").createInterface({input:child.stdout});
@@ -155,7 +247,7 @@ async function auditBatch(requests) {
   const results = [];
   try {
     for (const args of requests) {
-      const audit = workspaceSteps(...args);
+      const audit = cachedSteps(args,cache,binary);
       const step = audit.next();
       if (step.done) {
         results.push(step.value);
@@ -186,13 +278,24 @@ async function auditBatch(requests) {
   }
 }
 
-function* workspaceSteps(workDir, rulesPath, targetMaster) {
-  const { dist, model } = loadWorkspace(workDir);
+function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
+  // Generated workspace modules install globals. Only reuse a model while
+  // its own module bindings remain active, including across separate batches.
+  let loaded = cache?.owner.loaded;
+  if (!loaded || loaded.shared !== globalThis.SharedFloorplan ||
+      loaded.data !== globalThis.FLOORPLAN_DATA || loaded.layout !== globalThis.PhysicalLayout) {
+    loaded = {...loadWorkspace(workDir), shared:globalThis.SharedFloorplan,
+      data:globalThis.FLOORPLAN_DATA, layout:globalThis.PhysicalLayout};
+    if (cache) cache.owner.loaded = loaded;
+  }
+  const {dist,model} = loaded;
   const rtFile = path.join(dist, "routing-plan.js");
   if (!fs.existsSync(rtFile)) {
     return { ok: true, routedMasters: 0, checks: {}, violations: [] };
   }
   delete require.cache[require.resolve(rtFile)];
+  delete globalThis.ROUTING_PLAN;
+  delete globalThis.GEMINI_ROUTING_PLAN;
   require(rtFile);
   const routingPlan = globalThis.ROUTING_PLAN || globalThis.GEMINI_ROUTING_PLAN || { masters: {} };
   const rules = loadRules(rulesPath, dist);
@@ -203,9 +306,28 @@ function* workspaceSteps(workDir, rulesPath, targetMaster) {
     : model.root;
   if (!rootNode) throw new Error("Target master not found: " + targetMaster);
 
+  if (cache) {
+    const masters = new Set();
+    function visit(node) {
+      masters.add(node.master);
+      if (!node.hard) for (const child of node.children) {
+        if (child.children.length && !child.hard) visit(child);
+      }
+    }
+    visit(rootNode);
+    cache.dependencies = JSON.stringify([process.env.FLOORPLAN_CORE_BIN || "",
+      cache.binaryVersion, rules, snapshot(dist,["pcell-calibration.json"]),
+      Object.keys(routingPlan.masters || {}).length,
+      [...masters].map(id => [id,routingPlan.masters?.[id]])]);
+    if (cache.dependencies === cache.prior?.dependencies) {
+      cache.stats.hits++;
+      return structuredClone(cache.prior.result);
+    }
+  }
+
   const metals = [];
   const vias = [];
-  flattenRouting(model, routingPlan, rootNode, 0, 0, 0, null, "", metals, vias);
+  flattenRouting(model, routingPlan, rootNode, 0, 0, 0, null, "", metals, vias, cache);
 
   // Inject calibrated device-internal metal plate blockages (e.g. MIM capacitor M5 bottom / M6 top plates)
   const calFile = path.join(dist, "pcell-calibration.json");
@@ -522,4 +644,4 @@ if (require.main === module) {
   if (!result.ok) process.exit(1);
 }
 
-module.exports = { auditBatch, auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };
+module.exports = { createAuditCache, auditBatch, auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };

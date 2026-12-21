@@ -110,3 +110,9 @@ def test_worker_sweep_and_frame_isolation():
     rows = list(map(json.loads, proc.stdout.splitlines()))
     assert "error" in rows[1]
     assert [rows[i]["findings"][0]["islands"] for i in (0, 2, 3)] == [2, 3, 2]
+
+
+def test_incremental_cache(tmp_path):
+    work = tmp_path/"incremental"
+    publish(work)
+    subprocess.run(["node", ROOT/"tests/cache.cjs", work, BIN], check=True, timeout=30)
