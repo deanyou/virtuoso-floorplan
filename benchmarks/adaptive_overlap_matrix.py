@@ -22,5 +22,5 @@ def run(kind):
  plan=make(kind); path=OUT/f'adaptive-{kind}.json';path.write_text(json.dumps(plan,separators=(',',':')))
  t=time.perf_counter(); ref=naive(plan['instances']); nt=time.perf_counter()-t
  t=time.perf_counter(); out=json.loads(subprocess.run(['target/release/floorplan-core'],input=json.dumps(plan),text=True,capture_output=True,check=True).stdout); rt=time.perf_counter()-t
- m=out['metrics']; return {'fixture':str(path),'instances':len(plan['instances']),'naive_seconds':round(nt,6),'adaptive_seconds':round(rt,6),'speedup':round(nt/rt,2),'algorithm':m['algorithm'],'pair_match':ref[0]==m['overlap_pairs'],'area_delta':abs(ref[1]-m['overlap_area'])}
+ m=out['metrics']; return {'fixture':str(path),'instances':len(plan['instances']),'naive_seconds':round(nt,6),'adaptive_seconds':round(rt,6),'speedup':round(nt/rt,2),'algorithm':m['algorithm'],'pair_match':ref[0]==m['overlap_pairs'],'area_delta':abs(ref[1]-m['overlap_area']),'estimated_candidates':m['estimated_candidates'],'actual_candidates':m['actual_candidates'],'candidate_ratio':round(m['actual_candidates']/max(1,m['estimated_candidates']),3)}
 print(json.dumps([run(k) for k in ('sparse','uniform','dense','huge')],indent=2))
