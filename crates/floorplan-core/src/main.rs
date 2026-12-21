@@ -4,14 +4,22 @@ use std::io::{self, Read};
 fn worker() -> io::Result<()> {
     use std::io::{BufRead, Write};
     let mut out = io::stdout().lock();
+    let mut cache = workspace::NetCache::default();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str::<serde_json::Value>(&line?);
+        let reuse = request.as_ref().is_ok_and(|v| v["reuseNets"] == true);
         let result = request
             .ok()
             .filter(|v| v["schema"] == "workspace-routing-v1")
             .and_then(|v| serde_json::from_value::<workspace::Audit>(v).ok())
             .filter(|a| a.valid())
-            .map(workspace::audit)
+            .map(|a| {
+                if reuse {
+                    workspace::cached(a, &mut cache)
+                } else {
+                    workspace::audit(a)
+                }
+            })
             .unwrap_or_else(|| serde_json::json!({"error":"invalid workspace request"}));
         writeln!(out, "{}", result)?;
         out.flush()?;

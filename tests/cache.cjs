@@ -51,5 +51,25 @@ async function check(bin) {
   assert(cache.stats.resets>=5);
   fs.writeFileSync(file,original);
   assert((await compare())[0].ok);
+  if (!bin) return;
+  const inc = createAuditCache();
+  const fresh = [];
+  const current = global.ROUTING_PLAN;
+  const wires = current.masters["demo/receiver"].wires;
+  wires.push(["M6","FIXED",100,100,104,100,2],["M6","MOVE",100,110,104,110,2]);
+  function* edits() {
+    for (const y of [110,100,110]) {
+      wires.at(-1)[3] = wires.at(-1)[5] = y;
+      fs.writeFileSync(file,"globalThis.ROUTING_PLAN="+JSON.stringify(current)+";");
+      fresh.push(auditWorkspace(work));
+      yield [work];
+    }
+  }
+  const rows = await auditBatch(edits(),inc);
+  assert.deepEqual(rows,fresh);
+  assert.deepEqual(rows.map(r=>r.counts.short),[0,1,0]);
+  assert(inc.stats.indexHits>0 && inc.stats.netHits>0);
+  assert(inc.stats.netChecks>=4);
+  fs.writeFileSync(file,original);
 }
 check("").then(()=>check(binary)).catch(err=>{console.error(err);process.exitCode=1;});

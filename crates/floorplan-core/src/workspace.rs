@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 type Box4 = [f64; 4];
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Wire {
     layer: String,
     rect: Box4,
@@ -10,14 +10,14 @@ struct Wire {
     role: String,
     ends: Vec<[f64; 2]>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Via {
     x: f64,
     y: f64,
     size: f64,
     layers: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Net {
     net: String,
     top: usize,
@@ -61,7 +61,103 @@ fn join(p: &mut [usize], i: usize, j: usize) {
     let a = root(p, i);
     p[a] = root(p, j)
 }
+#[derive(Default)]
+pub struct NetCache {
+    entries: std::collections::HashMap<(String, [u64; 4], u64), (Net, NetResult)>,
+}
+struct NetResult {
+    opens: usize,
+    drops: usize,
+    findings: Vec<Value>,
+}
+fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
+    let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
+    let w = &n.wires;
+    let base = w.len();
+    let mut p: Vec<_> = (0..base + n.vias.len()).collect();
+    // Layer-local sweep. Keep equality at the connectivity tolerance.
+    let mut order: Vec<_> = (0..base).collect();
+    order.sort_unstable_by(|&i, &j| {
+        w[i].layer
+            .cmp(&w[j].layer)
+            .then_with(|| w[i].rect[0].total_cmp(&w[j].rect[0]))
+    });
+    let mut active: Vec<usize> = Vec::new();
+    let limit = tol + 0.001;
+    for i in order {
+        let s = &w[i];
+        active.retain(|&j| w[j].layer == s.layer && s.rect[0] - w[j].rect[2] <= limit);
+        for &j in &active {
+            let (x, y) = gap(s.rect, w[j].rect);
+            if x.max(0.).hypot(y.max(0.)) <= limit {
+                join(&mut p, i, j)
+            }
+        }
+        active.push(i);
+    }
+    for (i, v) in n.vias.iter().enumerate() {
+        for (j, s) in w.iter().enumerate() {
+            if v.layers.contains(&s.layer) && inside(s.rect, v.x, v.y, v.size * 0.5 + tol + 0.05) {
+                join(&mut p, base + i, j)
+            }
+        }
+        for (j, u) in n.vias[..i].iter().enumerate() {
+            if v.layers.iter().any(|l| u.layers.contains(l))
+                && (v.x - u.x).hypot(v.y - u.y) <= v.size.max(u.size) * 0.5 + 0.15
+            {
+                join(&mut p, base + i, base + j)
+            }
+        }
+    }
+    // Descendant geometry may bridge top wires but isolated child-only islands are out of scope.
+    let islands = (0..n.top)
+        .map(|i| root(&mut p, i))
+        .collect::<HashSet<_>>()
+        .len();
+    if islands > 1 {
+        opens += 1;
+        if findings.len() < 100 {
+            findings
+                .push(json!({"type":"open_net","net":n.net,"islands":islands,"wireCount":n.top}))
+        }
+    }
+    for (i, s) in w[..n.top].iter().enumerate() {
+        for &[x, y] in &s.ends {
+            if n.vias.iter().any(|v| {
+                v.layers.contains(&s.layer)
+                    && (v.x - x).hypot(v.y - y) <= s.width.max(v.size) * 0.75 + 0.15
+            }) || n
+                .ports
+                .iter()
+                .any(|[u, v]| (u - x).hypot(v - y) <= s.width * 0.75 + 0.25)
+                || w.iter().enumerate().any(|(j, t)| {
+                    j != i
+                        && s.layer == t.layer
+                        && inside(t.rect, x, y, if j < n.top { 0.12 } else { 0.3 })
+                })
+                || (!inside(bounds, x, y, 0.) && s.role.contains("dig"))
+                || n.boxes.iter().any(|r| inside(*r, x, y, 0.8))
+            {
+                continue;
+            }
+            drops += 1;
+            if findings.len() < 100 {
+                findings
+                    .push(json!({"type":"floating_drop","net":n.net,"layer":s.layer,"x":x,"y":y}))
+            }
+        }
+    }
+
+    NetResult {
+        opens,
+        drops,
+        findings,
+    }
+}
 pub fn audit(a: Audit) -> Value {
+    cached(a, &mut NetCache::default())
+}
+pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
     let mut findings = Vec::new();
     let mut plates = 0;
     let mut opens = 0;
@@ -92,88 +188,26 @@ pub fn audit(a: Audit) -> Value {
             }
         }
     }
+    let mut hits = 0;
     for n in a.nets {
-        let w = &n.wires;
-        let base = w.len();
-        let mut p: Vec<_> = (0..base + n.vias.len()).collect();
-        // Layer-local sweep. Keep equality at the connectivity tolerance.
-        let mut order: Vec<_> = (0..base).collect();
-        order.sort_unstable_by(|&i, &j| {
-            w[i].layer
-                .cmp(&w[j].layer)
-                .then_with(|| w[i].rect[0].total_cmp(&w[j].rect[0]))
-        });
-        let mut active: Vec<usize> = Vec::new();
-        let limit = a.tol + 0.001;
-        for i in order {
-            let s = &w[i];
-            active.retain(|&j| w[j].layer == s.layer && s.rect[0] - w[j].rect[2] <= limit);
-            for &j in &active {
-                let (x, y) = gap(s.rect, w[j].rect);
-                if x.max(0.).hypot(y.max(0.)) <= limit {
-                    join(&mut p, i, j)
-                }
-            }
-            active.push(i);
+        let key = (n.net.clone(), a.bounds.map(f64::to_bits), a.tol.to_bits());
+        if cache.entries.len() >= 512 && !cache.entries.contains_key(&key) {
+            cache.entries.clear();
         }
-        for (i, v) in n.vias.iter().enumerate() {
-            for (j, s) in w.iter().enumerate() {
-                if v.layers.contains(&s.layer)
-                    && inside(s.rect, v.x, v.y, v.size * 0.5 + a.tol + 0.05)
-                {
-                    join(&mut p, base + i, j)
-                }
-            }
-            for (j, u) in n.vias[..i].iter().enumerate() {
-                if v.layers.iter().any(|l| u.layers.contains(l))
-                    && (v.x - u.x).hypot(v.y - u.y) <= v.size.max(u.size) * 0.5 + 0.15
-                {
-                    join(&mut p, base + i, base + j)
-                }
-            }
-        }
-        // Descendant geometry may bridge top wires but isolated child-only islands are out of scope.
-        let islands = (0..n.top)
-            .map(|i| root(&mut p, i))
-            .collect::<HashSet<_>>()
-            .len();
-        if islands > 1 {
-            opens += 1;
-            if findings.len() < 100 {
-                findings.push(
-                    json!({"type":"open_net","net":n.net,"islands":islands,"wireCount":n.top}),
-                )
-            }
-        }
-        for (i, s) in w[..n.top].iter().enumerate() {
-            for &[x, y] in &s.ends {
-                if n.vias.iter().any(|v| {
-                    v.layers.contains(&s.layer)
-                        && (v.x - x).hypot(v.y - y) <= s.width.max(v.size) * 0.75 + 0.15
-                }) || n
-                    .ports
-                    .iter()
-                    .any(|[u, v]| (u - x).hypot(v - y) <= s.width * 0.75 + 0.25)
-                    || w.iter().enumerate().any(|(j, t)| {
-                        j != i
-                            && s.layer == t.layer
-                            && inside(t.rect, x, y, if j < n.top { 0.12 } else { 0.3 })
-                    })
-                    || (!inside(a.bounds, x, y, 0.) && s.role.contains("dig"))
-                    || n.boxes.iter().any(|r| inside(*r, x, y, 0.8))
-                {
-                    continue;
-                }
-                drops += 1;
-                if findings.len() < 100 {
-                    findings.push(
-                        json!({"type":"floating_drop","net":n.net,"layer":s.layer,"x":x,"y":y}),
-                    )
-                }
-            }
-        }
+        let result = if let Some((_, result)) = cache.entries.get(&key).filter(|(old, _)| old == &n)
+        {
+            hits += 1;
+            result
+        } else {
+            let row = check_net(&n, a.tol, a.bounds);
+            cache.entries.remove(&key);
+            &cache.entries.entry(key).or_insert_with(|| (n, row)).1
+        };
+        opens += result.opens;
+        drops += result.drops;
+        findings.extend(result.findings.iter().take(100 - findings.len()).cloned());
     }
-    json!({"schema":"workspace-evidence-v1","plates":plates,"opens":opens,"drops":drops,"findings":findings})
+    json!({"schema":"workspace-evidence-v1","net_hits":hits,"plates":plates,"opens":opens,"drops":drops,"findings":findings})
 }
 
 impl Audit {

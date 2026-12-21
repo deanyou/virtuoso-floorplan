@@ -116,3 +116,24 @@ def test_incremental_cache(tmp_path):
     work = tmp_path/"incremental"
     publish(work)
     subprocess.run(["node", ROOT/"tests/cache.cjs", work, BIN], check=True, timeout=30)
+
+
+def test_net_cache_invalidation():
+    wire = dict(layer="M1", rect=[0, 0, 1, 1], width=.2, role="sig", ends=[[0, 0]])
+    net = dict(net="N", top=1, wires=[wire], vias=[], ports=[], boxes=[])
+    data = dict(schema="workspace-routing-v1", reuseNets=True, tol=0,
+                bounds=[0, 0, 2, 2], nets=[net], metals=[])
+    frames = [json.dumps(data)] * 2
+    net["ports"].append([0, 0])
+    frames.append(json.dumps(data))
+    data["tol"] = .01
+    frames.append(json.dumps(data))
+    data["bounds"][2] = 3
+    frames.append(json.dumps(data))
+    net["ports"].clear()
+    frames.append(json.dumps(data))
+    proc = subprocess.run([BIN, "--workspace-worker"], input="\n".join(frames)+"\n",
+                          text=True, capture_output=True, timeout=5, check=True)
+    rows = list(map(json.loads, proc.stdout.splitlines()))
+    assert [x["net_hits"] for x in rows] == [0, 1, 0, 0, 0, 0]
+    assert [x["drops"] for x in rows] == [1, 1, 0, 0, 0, 1]

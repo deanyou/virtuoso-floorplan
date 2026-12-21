@@ -37,3 +37,17 @@ get transaction isolation.
 
 Run python3 benchmarks/run_workspace.py for repeated audits and ten
 parent edits interleaved with child audits. Both compare full reports.
+
+### Network reuse
+
+Within a cached Rust batch, up to 512 net entries are retained. Matching
+requires identical net inputs (including child geometry, ports, vias and
+boxes), tolerance and bounds. Device plates and cross-net rules are still
+checked. Node stores up to 128 layer/via sweep permutations, reused only
+when each X start matches, always using the current objects. Inspect
+netHits, netChecks and indexHits in cache.stats. Passing null disables
+both reuse paths. The Rust cache expires when the batch worker exits.
+
+Run python3 benchmarks/net_reuse.py for an isolated synthetic test of
+16 dense nets with 250 coincident segments each, changing one port in
+each of ten frames. This excludes Node and is not a production layout.

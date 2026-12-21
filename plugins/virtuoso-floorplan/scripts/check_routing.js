@@ -80,7 +80,7 @@ function resolveNet(localNet, netMap, prefix) {
 // One workspace per cache. Model or placement changes invalidate every transform.
 // Routing edits invalidate only targets whose flattened dependencies changed.
 function createAuditCache() {
-  return {pieces:new Map(), reports:new Map(), stats:{hits:0, reused:0, built:0, resets:0}};
+  return {orders:new Map(), pieces:new Map(), reports:new Map(), stats:{netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
 }
 
 function remember(map, key, value, limit) {
@@ -112,6 +112,7 @@ function* cachedSteps(args, cache, binary) {
   if (cache.modelKey !== modelKey) {
     cache.modelKey = modelKey;
     cache.loaded = null;
+    cache.orders.clear();
     cache.pieces.clear();
     cache.reports.clear();
     cache.stats.resets++;
@@ -278,6 +279,22 @@ async function runBatch(requests, cache) {
   }
 }
 
+// Cache only the sweep permutation. Always test current objects, including
+// changed widths, nets and Y positions even when X ordering is identical.
+function sweepOrder(cache, slot, items, x) {
+  if (!cache) return items.sort((a,b)=>x(a)-x(b));
+  const prior = cache.owner.orders.get(slot);
+  if (prior && prior.starts.length === items.length &&
+      items.every((item,i)=>x(item) === prior.starts[i])) {
+    cache.stats.indexHits++;
+    return prior.order.map(i=>items[i]);
+  }
+  const starts = items.map(x);
+  const order = starts.map((_,i)=>i).sort((a,b)=>starts[a]-starts[b]);
+  remember(cache.owner.orders,slot,{starts,order},128);
+  return order.map(i=>items[i]);
+}
+
 function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   // Generated workspace modules install globals. Only reuse a model while
   // its own module bindings remain active, including across separate batches.
@@ -433,13 +450,18 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
         nets.push({net, top:list.length, wires, vias:cuts,
           ports:netPorts.get(net)||[], boxes:netBoxes.get(net)||[]});
       }
-      const r = yield ({schema:"workspace-routing-v1", tol, metals, nets,
+      const r = yield ({schema:"workspace-routing-v1", reuseNets:!!cache, tol, metals, nets,
         bounds:[bounds.x,bounds.y,bounds.x+bounds.w,bounds.y+bounds.h]});
       if (r.available && r.schema === "workspace-evidence-v1" &&
           [r.plates,r.opens,r.drops].every(x => Number.isSafeInteger(x) && x >= 0) &&
           Array.isArray(r.findings) && r.findings.length === Math.min(100,r.plates+r.opens+r.drops) &&
           r.findings.every(f => ["device_plate_short","open_net","floating_drop"].includes(f?.type))) {
         native = r;
+        if (cache) {
+          const hits = r.net_hits ?? 0;
+          cache.stats.netHits += hits;
+          cache.stats.netChecks += nets.length - hits;
+        }
       } else console.error("Rust workspace audit unavailable, using JS");
     }
   // 1. Minimum metal width
@@ -459,9 +481,9 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
     if (!byLayer.has(m.layer)) byLayer.set(m.layer, []);
     byLayer.get(m.layer).push(m);
   }
-  for (const [layer, list] of byLayer.entries()) {
+  for (const [layer, unsorted] of byLayer.entries()) {
     const minS = rules.minSpacing[layer] ?? 0.20;
-    list.sort((a, b) => a.rect[0] - b.rect[0]);
+    const list = sweepOrder(cache, JSON.stringify([rootNode.master,"layer",layer]), unsorted, a=>a.rect[0]);
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
       for (let j = i + 1; j < list.length; j++) {
@@ -497,10 +519,10 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
     if (!byVtype.has(v.vtype)) byVtype.set(v.vtype, []);
     byVtype.get(v.vtype).push(v);
   }
-  for (const [vtype, list] of byVtype.entries()) {
+  for (const [vtype, unsorted] of byVtype.entries()) {
     const sz = rules.viaSize[vtype] ?? 0.24;
     const minS = rules.viaSpacing[vtype] ?? 0.24;
-    list.sort((a, b) => a.x - b.x);
+    const list = sweepOrder(cache, JSON.stringify([rootNode.master,"vtype",vtype]), unsorted, a=>a.x);
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
       const sa = a.size ?? sz;
