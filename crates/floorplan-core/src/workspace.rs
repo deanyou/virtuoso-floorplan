@@ -96,16 +96,25 @@ pub fn audit(a: Audit) -> Value {
         let w = &n.wires;
         let base = w.len();
         let mut p: Vec<_> = (0..base + n.vias.len()).collect();
-        for (i, s) in w.iter().enumerate() {
-            for (j, t) in w[..i].iter().enumerate() {
-                if s.layer != t.layer {
-                    continue;
-                }
-                let (x, y) = gap(s.rect, t.rect);
-                if x.max(0.).hypot(y.max(0.)) <= a.tol + 0.001 {
+        // Layer-local sweep. Keep equality at the connectivity tolerance.
+        let mut order: Vec<_> = (0..base).collect();
+        order.sort_unstable_by(|&i, &j| {
+            w[i].layer
+                .cmp(&w[j].layer)
+                .then_with(|| w[i].rect[0].total_cmp(&w[j].rect[0]))
+        });
+        let mut active: Vec<usize> = Vec::new();
+        let limit = a.tol + 0.001;
+        for i in order {
+            let s = &w[i];
+            active.retain(|&j| w[j].layer == s.layer && s.rect[0] - w[j].rect[2] <= limit);
+            for &j in &active {
+                let (x, y) = gap(s.rect, w[j].rect);
+                if x.max(0.).hypot(y.max(0.)) <= limit {
                     join(&mut p, i, j)
                 }
             }
+            active.push(i);
         }
         for (i, v) in n.vias.iter().enumerate() {
             for (j, s) in w.iter().enumerate() {
@@ -165,4 +174,10 @@ pub fn audit(a: Audit) -> Value {
         }
     }
     json!({"schema":"workspace-evidence-v1","plates":plates,"opens":opens,"drops":drops,"findings":findings})
+}
+
+impl Audit {
+    pub fn valid(&self) -> bool {
+        self.nets.iter().all(|n| n.top <= n.wires.len())
+    }
 }

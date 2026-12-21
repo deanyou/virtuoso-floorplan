@@ -84,3 +84,29 @@ if __name__ == "__main__":
                 assert audit(work, binary)["ok"]
                 samples.append((time.perf_counter()-start)*1000)
             print("rust" if binary else "js", "median ms", median(samples[1:]))
+
+
+def test_worker_batch(tmp_path):
+    work = tmp_path/"batch"
+    publish(work)
+    subprocess.run(["node", ROOT/"benchmarks/workspace_batch.cjs", work, BIN, "2"],
+                   check=True, timeout=30)
+    stream = subprocess.run([BIN, "--workspace-worker"], input='bad\n{}\n',
+                            text=True, capture_output=True, check=True, timeout=5)
+    assert [json.loads(line)["error"] for line in stream.stdout.splitlines()] == [
+        "invalid workspace request"] * 2
+
+
+def test_worker_sweep_and_frame_isolation():
+    def request(offset):
+        wires = [dict(layer=layer, rect=[x, 0, x+1, 1], width=1, role="sig", ends=[])
+                 for x, layer in [(offset, "M1"), (0, "M2"), (0, "M1")]]
+        return json.dumps(dict(schema="workspace-routing-v1", tol=0, bounds=[0, 0, 4, 4],
+                               metals=[], nets=[dict(net="A", top=3, wires=wires,
+                                                     vias=[], ports=[], boxes=[])]))
+    frames = [request(1), "bad", request(1.002), request(1.0009)]
+    proc = subprocess.run([BIN, "--workspace-worker"], input="\n".join(frames)+"\n",
+                          text=True, capture_output=True, timeout=5, check=True)
+    rows = list(map(json.loads, proc.stdout.splitlines()))
+    assert "error" in rows[1]
+    assert [rows[i]["findings"][0]["islands"] for i in (0, 2, 3)] == [2, 3, 2]

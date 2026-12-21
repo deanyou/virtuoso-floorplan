@@ -129,7 +129,64 @@ function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix
   }
 }
 
-function auditWorkspace(workDir, rulesPath, targetMaster) {
+// Both drivers resume the same audit with the response to its single native request.
+function auditWorkspace(...args) {
+  const audit = workspaceSteps(...args);
+  const step = audit.next();
+  return step.done ? step.value : audit.next(rustGeometryAudit(step.value)).value;
+}
+
+async function auditBatch(requests) {
+  const binary = process.env.FLOORPLAN_CORE_BIN;
+  if (!binary) return requests.map(args => auditWorkspace(...args));
+  const child = require("node:child_process").spawn(binary, ["--workspace-worker"],
+    {stdio:["pipe","pipe","ignore"]});
+  const reader = require("node:readline").createInterface({input:child.stdout});
+  const lines = reader[Symbol.asyncIterator]();
+  let failed = false;
+  function stop() {
+    failed = true;
+    reader.close();
+    child.kill("SIGKILL");
+  }
+  child.on("error", stop);
+  child.stdin.on("error", stop);
+  child.stdout.on("error", stop);
+  const results = [];
+  try {
+    for (const args of requests) {
+      const audit = workspaceSteps(...args);
+      const step = audit.next();
+      if (step.done) {
+        results.push(step.value);
+        continue;
+      }
+      let reply = {available:false};
+      if (!failed) {
+        const timer = setTimeout(stop, 30000);
+        try {
+          child.stdin.write(JSON.stringify(step.value) + "\n");
+          const line = await lines.next();
+          if (line.done) throw new Error("worker EOF");
+          const data = JSON.parse(line.value);
+          if (data?.schema !== "workspace-evidence-v1") throw new Error("worker protocol");
+          reply = {...data, available:true};
+        } catch {
+          stop();
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      results.push(audit.next(reply).value);
+    }
+    return results;
+  } finally {
+    child.stdin.end();
+    stop();
+  }
+}
+
+function* workspaceSteps(workDir, rulesPath, targetMaster) {
   const { dist, model } = loadWorkspace(workDir);
   const rtFile = path.join(dist, "routing-plan.js");
   if (!fs.existsSync(rtFile)) {
@@ -254,7 +311,7 @@ function auditWorkspace(workDir, rulesPath, targetMaster) {
         nets.push({net, top:list.length, wires, vias:cuts,
           ports:netPorts.get(net)||[], boxes:netBoxes.get(net)||[]});
       }
-      const r = rustGeometryAudit({schema:"workspace-routing-v1", tol, metals, nets,
+      const r = yield ({schema:"workspace-routing-v1", tol, metals, nets,
         bounds:[bounds.x,bounds.y,bounds.x+bounds.w,bounds.y+bounds.h]});
       if (r.available && r.schema === "workspace-evidence-v1" &&
           [r.plates,r.opens,r.drops].every(x => Number.isSafeInteger(x) && x >= 0) &&
@@ -465,4 +522,4 @@ if (require.main === module) {
   if (!result.ok) process.exit(1);
 }
 
-module.exports = { auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };
+module.exports = { auditBatch, auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };

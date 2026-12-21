@@ -1,7 +1,28 @@
 mod workspace;
 use floorplan_core::{canonical_hash, check_routing, metrics, Plan, RoutingInput};
 use std::io::{self, Read};
+fn worker() -> io::Result<()> {
+    use std::io::{BufRead, Write};
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let request = serde_json::from_str::<serde_json::Value>(&line?);
+        let result = request
+            .ok()
+            .filter(|v| v["schema"] == "workspace-routing-v1")
+            .and_then(|v| serde_json::from_value::<workspace::Audit>(v).ok())
+            .filter(|a| a.valid())
+            .map(workspace::audit)
+            .unwrap_or_else(|| serde_json::json!({"error":"invalid workspace request"}));
+        writeln!(out, "{}", result)?;
+        out.flush()?;
+    }
+    Ok(())
+}
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--workspace-worker") {
+        worker().expect("workspace stream");
+        return;
+    }
     let mut s = String::new();
     io::stdin().read_to_string(&mut s).expect("stdin");
     let v: serde_json::Value = serde_json::from_str(&s).expect("JSON");
