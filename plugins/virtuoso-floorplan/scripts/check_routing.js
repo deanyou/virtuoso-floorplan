@@ -104,17 +104,19 @@ function snapshot(dist, files) {
 
 // Only the generated single JSON assignment takes this path. Custom
 // JavaScript (including additional statements) still runs through require.
-function readRouting(file, cache) {
-  delete require.cache[require.resolve(file)];
-  delete globalThis.ROUTING_PLAN;
-  delete globalThis.GEMINI_ROUTING_PLAN;
+function readRouting(file, cache, privatePlan=false) {
+  if (!privatePlan) {
+    delete require.cache[require.resolve(file)];
+    delete globalThis.ROUTING_PLAN;
+    delete globalThis.GEMINI_ROUTING_PLAN;
+  }
   if (cache) {
     const text = fs.readFileSync(file,"utf8").trim();
     const prefix = /^globalThis\.(ROUTING_PLAN|GEMINI_ROUTING_PLAN)\s*=\s*(?=\{)/.exec(text);
     if (prefix && !text.includes("__proto__")) {
       try {
         const plan = JSON.parse(text.slice(prefix[0].length,text.endsWith(";") ? -1 : undefined));
-        globalThis[prefix[1]] = plan;
+        if (!privatePlan) globalThis[prefix[1]] = plan;
         cache.stats.jsonLoads++;
         return plan;
       } catch (err) {
@@ -122,8 +124,10 @@ function readRouting(file, cache) {
       }
     }
   }
+  if (privatePlan) return structuredClone(readRouting(file,null));
   require(file);
-  return globalThis.ROUTING_PLAN || globalThis.GEMINI_ROUTING_PLAN || {masters:{}};
+  const loaded = globalThis.ROUTING_PLAN || globalThis.GEMINI_ROUTING_PLAN || {masters:{}};
+  return loaded;
 }
 
 // Intern flat routing tuples by position. Cache copies, since callers can
@@ -302,9 +306,152 @@ function sameWire(a,b) {
     a.ends.every(([x,y],i)=>x===b.ends[i][0] && y===b.ends[i][1]);
 }
 
+// A preview session owns its plan, worker and geometry. Never publish its
+// uncommitted coordinates into the workspace or the shared report cache.
+async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
+  const dist = path.resolve(work,"dist");
+  const files = ["design","initial-plan","reviewed-placement","geometry","shared-layout",
+    "placement-review","physical-layout","physical-plan","routing-plan"].map(x=>x+".js");
+  files.push("pcell-calibration.json","signoff-config.json");
+  const binary = process.env.FLOORPLAN_CORE_BIN;
+  const fingerprint = () => {
+    const stat = binary && fs.statSync(binary,{bigint:true,throwIfNoEntry:false});
+    return require("node:crypto").createHash("sha256")
+      .update(JSON.stringify([dist,snapshot(dist,files),loadRules(rulesPath,dist),binary,
+        stat ? String(stat.ino)+"/"+stat.ctimeNs : null])).digest("hex");
+  };
+  const base = fingerprint();
+  function verify() {
+    if (binary !== process.env.FLOORPLAN_CORE_BIN || fingerprint() !== base)
+      throw new Error("workspace changed; restart auditEdits");
+  }
+  const owner = createAuditCache();
+  const session = {owner,stats:owner.stats,pieces:owner.pieces};
+  const plan = readRouting(path.join(dist,"routing-plan.js"),session,true);
+  const rules = loadRules(rulesPath,dist);
+  let fast = null, seq = 0;
+  function* full() {
+    const steps = workspaceSteps(work,rulesPath,null,session,plan);
+    const step = steps.next();
+    let report = step.value;
+    if (!step.done) {
+      const reply = yield step.value;
+      report = steps.next(reply).value;
+    }
+    const c = report.counts;
+    // With a clean non-connectivity prefix, only native connectivity
+    // findings can change on a proven isolated coordinate replacement.
+    fast = report.connectivityBackend==="rust" && !report.devicePlates &&
+      !step.value.metals.some(m=>m.role==="device_plate") &&
+      !(c.width || c.short || c.spacing || c.viaSpacing || c.importedInternal)
+      ? {input:step.value,report:structuredClone(report)} : null;
+    stats.full++;
+    return report;
+  }
+  function* apply(edit) {
+    const wires = plan.masters?.[session.rootMaster]?.wires;
+    if (!edit || typeof edit!=="object") throw new Error("invalid wire edit");
+    const {index,coords} = edit;
+    if (Object.keys(edit).some(k=>!["base","index","coords","fingerprint"].includes(k)) ||
+        (edit.fingerprint!==undefined && edit.fingerprint!==base) || edit.base!==seq || !Number.isSafeInteger(index) || index<0 || !wires?.[index] ||
+        !Array.isArray(coords) || coords.length!==4 || !Array.from(coords).every(Number.isFinite))
+      throw new Error("invalid or stale wire edit");
+    const seg = wires[index];
+    const [layer,net] = seg;
+    const width = seg[6], role = seg[7] ?? "sig";
+    const [x0,y0,x1,y1] = coords;
+    const h = width/2;
+    const rect = [Math.min(x0,x1)-h,Math.min(y0,y1)-h,Math.max(x0,x1)+h,Math.max(y0,y1)+h];
+    if (!rect.every(Number.isFinite) || !(width>0)) throw new Error("invalid wire geometry");
+    wires[index] = [layer,net,...coords,...seg.slice(6)];
+    seq++;
+    if (!fast || (fast.target && fast.target.net!==net)) return yield* full();
+    const {input,report} = fast;
+    if (!fast.target) {
+      const target = input.nets.find(n=>n.net===net);
+      if (!target) return yield* full();
+      fast.target = target;
+      fast.positions = new Map();
+      let j = 0;
+      for (let i=0;i<wires.length;i++) if (wires[i][1]===net) fast.positions.set(i,j++);
+      // Other nets cannot move while this index is live. A change of
+      // target net rebuilds the snapshot before any further reuse.
+      fast.foreign = new Map();
+      for (const m of input.metals) if (m.net!==net) {
+        if (!fast.foreign.has(m.layer)) fast.foreign.set(m.layer,[]);
+        fast.foreign.get(m.layer).push(m.rect);
+      }
+      for (const group of fast.foreign.values()) {
+        group.sort((a,b)=>a[0]-b[0]);
+        let end = -Infinity;
+        group.ends = group.map(r=>end=Math.max(end,r[2]));
+      }
+      input.metals = [];
+    }
+    const min = rules.minSpacing[layer] ?? .20;
+    const group = fast.foreign.get(layer) || [];
+    let lo=0, hi=group.length;
+    while (lo<hi) {
+      const mid=Math.floor((lo+hi)/2);
+      if (rect[0]-group.ends[mid] > Math.max(0,min-rules.tolerance)) lo=mid+1;
+      else hi=mid;
+    }
+    for (let i=lo; i<group.length; i++) {
+      const other = group[i];
+      if (other[0]-rect[2] > Math.max(0,min-rules.tolerance)) break;
+      const gap = boxGap(rect,other);
+      if (gap < -rules.tolerance || gap+rules.tolerance < min) return yield* full();
+    }
+    const target = fast.target;
+    target.wires = target.wires.slice();
+    target.wires[fast.positions.get(index)] = {layer,x0,y0,x1,y1,width,role,rect,ends:[[x0,y0],[x1,y1]]};
+    const r = yield input;
+    if (!validEvidence(r) || r.plates) return yield* full();
+    const result = structuredClone(report);
+    result.counts.openNet = r.opens;
+    result.counts.floatingDrop = r.drops;
+    result.totalViolations = r.opens+r.drops;
+    result.ok = result.totalViolations===0;
+    result.violations = r.findings;
+    stats.local++;
+    return result;
+  }
+  async function* jobs() {
+    yield full();
+    for await (const edit of edits) {
+      verify();
+      yield apply(edit);
+    }
+  }
+  stats.full=stats.local=0;
+  for await (const report of drive(jobs(),owner,binary)) {
+    verify();
+    yield {seq,fingerprint:base,report};
+  }
+}
+
+function validEvidence(r) {
+  return r.available && r.schema === "workspace-evidence-v1" &&
+    [r.plates,r.opens,r.drops].every(x=>Number.isSafeInteger(x) && x>=0) &&
+    Array.isArray(r.findings) && r.findings.length===Math.min(100,r.plates+r.opens+r.drops) &&
+    r.findings.every(f=>["device_plate_short","open_net","floating_drop"].includes(f?.type));
+}
+
 async function runBatch(requests, cache) {
   const binary = process.env.FLOORPLAN_CORE_BIN;
-  if (!binary) return Array.from(requests,args => cachedSteps(args,cache,binary).next().value);
+  function* jobs() {
+    for (const args of requests) yield cachedSteps(args,cache,binary);
+  }
+  const results = [];
+  for await (const row of drive(jobs(),cache,binary)) results.push(row);
+  return results;
+}
+
+async function* drive(jobs,cache,binary) {
+  if (!binary) {
+    for await (const audit of jobs) yield audit.next().value;
+    return;
+  }
   const child = require("node:child_process").spawn(binary, ["--workspace-worker"],
     {stdio:["pipe","pipe","ignore"]});
   const reader = require("node:readline").createInterface({input:child.stdout});
@@ -373,31 +520,27 @@ async function runBatch(requests, cache) {
     cache.stats.omitted += delta ? order.length-changed.length : 0;
     return data;
   }
-  const results = [];
   try {
-    for (const args of requests) {
-      const audit = cachedSteps(args,cache,binary);
-      const step = audit.next();
-      if (step.done) {
-        results.push(step.value);
-        continue;
-      }
-      let reply = {available:false};
-      if (!failed) {
-        const timer = setTimeout(stop, 30000);
-        try {
-          const data = await send(step.value);
-          if (data?.schema !== "workspace-evidence-v1") throw new Error("worker protocol");
-          reply = {...data, available:true};
-        } catch {
-          stop();
-        } finally {
-          clearTimeout(timer);
+    for await (const audit of jobs) {
+      let step = audit.next();
+      while (!step.done) {
+        let reply = {available:false};
+        if (!failed) {
+          const timer = setTimeout(stop, 30000);
+          try {
+            const data = await send(step.value);
+            if (data?.schema !== "workspace-evidence-v1") throw new Error("worker protocol");
+            reply = {...data, available:true};
+          } catch {
+            stop();
+          } finally {
+            clearTimeout(timer);
+          }
         }
+        step = audit.next(reply);
       }
-      results.push(audit.next(reply).value);
+      yield step.value;
     }
-    return results;
   } finally {
     child.stdin.end();
     stop();
@@ -420,7 +563,7 @@ function sweepOrder(cache, slot, items, x) {
   return order.map(i=>items[i]);
 }
 
-function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
+function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
   // Generated workspace modules install globals. Only reuse a model while
   // its own module bindings remain active, including across separate batches.
   let loaded = cache?.owner.loaded;
@@ -435,7 +578,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   if (!fs.existsSync(rtFile)) {
     return { ok: true, routedMasters: 0, checks: {}, violations: [] };
   }
-  const routingPlan = readRouting(rtFile,cache);
+  const routingPlan = preview || readRouting(rtFile,cache);
   const rules = loadRules(rulesPath, dist);
   const tol = rules.tolerance;
 
@@ -445,6 +588,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   if (!rootNode) throw new Error("Target master not found: " + targetMaster);
 
   if (cache) {
+    cache.rootMaster = rootNode.master;
     const masters = new Set();
     function visit(node) {
       masters.add(node.master);
@@ -599,10 +743,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
       const r = yield ({schema:"workspace-routing-v1", reuseNets:!!cache, tol, metals, nets,
         cut_groups, graph_stats:!!cache,
         bounds:[bounds.x,bounds.y,bounds.x+bounds.w,bounds.y+bounds.h]});
-      if (r.available && r.schema === "workspace-evidence-v1" &&
-          [r.plates,r.opens,r.drops].every(x => Number.isSafeInteger(x) && x >= 0) &&
-          Array.isArray(r.findings) && r.findings.length === Math.min(100,r.plates+r.opens+r.drops) &&
-          r.findings.every(f => ["device_plate_short","open_net","floating_drop"].includes(f?.type))) {
+      if (validEvidence(r)) {
         native = r;
         if (cache) {
           const hits = r.net_hits ?? 0;
@@ -830,21 +971,51 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   };
 }
 
+async function streamEdits(work,rulesPath,file) {
+  const input = file==="-" ? process.stdin : fs.createReadStream(file);
+  const lines = require("node:readline").createInterface({input,crlfDelay:Infinity});
+  async function* edits() {
+    for await (const line of iterator) if (line.trim()) yield JSON.parse(line);
+  }
+  // Attach the iterator before the cold audit, so piped edits are not lost.
+  const iterator = lines[Symbol.asyncIterator]();
+  let ok = true;
+  try {
+    for await (const frame of auditEdits(work,edits(),{rulesPath})) {
+      if (!process.stdout.write(JSON.stringify(frame)+"\n"))
+        await require("node:events").once(process.stdout,"drain");
+      ok = frame.report.ok;
+    }
+    if (!ok) process.exitCode=1;
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
 if (require.main === module) {
   const args = process.argv.slice(2);
-  let workDir = null, rulesPath = null, master = null;
+  let workDir = null, rulesPath = null, master = null, editsFile = null;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--rules") rulesPath = args[++i];
     else if (args[i] === "--master") master = args[++i];
+    else if (args[i] === "--edits") editsFile = args[++i];
     else if (!workDir) workDir = args[i];
   }
-  if (!workDir) {
-    console.error("Usage: node check_routing.js WORK [--rules RULES.json] [--master LIB/CELL]");
+  if (!workDir || editsFile===undefined || (editsFile!==null && master)) {
+    console.error("Usage: node check_routing.js WORK [--rules RULES.json] [--master LIB/CELL | --edits FILE.jsonl|-]");
     process.exit(2);
   }
-  const result = auditWorkspace(workDir, rulesPath, master);
-  console.log(JSON.stringify(result, null, 2));
-  if (!result.ok) process.exit(1);
+  if (editsFile!==null) {
+    streamEdits(workDir,rulesPath,editsFile).catch(err=>{
+      console.error(err.message);
+      process.exitCode=2;
+    });
+  } else {
+    const result = auditWorkspace(workDir, rulesPath, master);
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exit(1);
+  }
 }
 
-module.exports = { createAuditCache, auditBatch, auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };
+module.exports = { auditEdits, createAuditCache, auditBatch, auditWorkspace, loadRules, flattenRouting, rustGeometryAudit };

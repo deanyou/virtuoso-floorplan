@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const assert = require("node:assert/strict");
-const {auditBatch,createAuditCache} = require(process.argv[4] || "../plugins/virtuoso-floorplan/scripts/check_routing.js");
+const {auditEdits,auditBatch,createAuditCache} = require(process.argv[4] || "../plugins/virtuoso-floorplan/scripts/check_routing.js");
 const [source,binary] = process.argv.slice(2);
 const work = fs.mkdtempSync(path.join(os.tmpdir(),"fp-100k-"));
 process.on("exit",()=>fs.rmSync(work,{recursive:true,force:true}));
@@ -53,6 +53,29 @@ async function measure(cache) {
     assert(inc.checks.slice(1).every(n=>n>0 && n<=8));
     assert(cache.stats.reusedWires>=599994);
   }
+  let preview;
+  if (auditEdits) {
+    const stats={}, frames=[], times=[];
+    const original=fs.readFileSync(file);
+    const edits=Array.from({length:6},(_,base)=>{
+      const offset=Math.floor(base/2)*4+1;
+      const [, ,x,,end]=extra[offset];
+      const y=base%2 ? 100 : 105;
+      return {base,index:top.wires.length-extra.length+offset,coords:[x,y,end,y]};
+    });
+    let start=performance.now();
+    for await (const {seq,report} of auditEdits(work,edits,{stats})) {
+      times.push(performance.now()-start);
+      assert.equal(seq,frames.length);
+      frames.push(report);
+      start=performance.now();
+    }
+    assert.deepEqual(frames,full.rows);
+    assert.deepEqual(fs.readFileSync(file),original);
+    assert.equal(stats.local,6);
+    const warm=times.slice(1).sort((a,b)=>a-b);
+    preview={stats,cold:times[0],edits:times.slice(1),median:(warm[2]+warm[3])/2};
+  }
   const digest = require("node:crypto").createHash("sha256").update(JSON.stringify(inc.rows)).digest("hex");
-  console.log(JSON.stringify({digest,endpointChecks:inc.checks,writeMs:inc.writes,coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
+  console.log(JSON.stringify({preview,digest,endpointChecks:inc.checks,writeMs:inc.writes,coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
 })().catch(err=>{console.error(err);process.exitCode=1;});

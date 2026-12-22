@@ -1,0 +1,58 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const {auditWorkspace,auditEdits} = require("../plugins/virtuoso-floorplan/scripts/check_routing.js");
+const [work,reference,bin] = process.argv.slice(2);
+const file = work+"/dist/routing-plan.js";
+const before = fs.readFileSync(file);
+require(file);
+const plan = global.ROUTING_PLAN;
+const wires = plan.masters["demo/receiver"].wires;
+const offset = wires.length;
+wires.push(["M6","A",100,100,104,100,2],["M6","B",120,100,124,100,2],
+           ["M6","A",105,100,110,100,2],["M6","VDD",160,100,165,100,2]);
+const encode = ()=>"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";";
+const base = encode();
+fs.writeFileSync(file,base);
+const edits = [[0,101],[0,113],[0,119],[0,100],[2,106],[1,130],[3,100],[3,160]]
+  .map(([i,x],seq)=>({base:seq,index:offset+i,coords:[x,100,x+4,100]}));
+async function check(binary) {
+  process.env.FLOORPLAN_CORE_BIN=binary;
+  const stats={},rows=[];
+  const copy=JSON.parse(base.slice(base.indexOf("{"),-1));
+  async function* source() {
+    for (const edit of edits) { await Promise.resolve(); yield edit; }
+  }
+  for await (const frame of auditEdits(work,source(),{stats})) {
+    assert.equal(frame.seq,rows.length);
+    if (frame.seq) {
+      const e=edits[frame.seq-1];
+      copy.masters["demo/receiver"].wires[e.index].splice(2,4,...e.coords);
+    }
+    fs.writeFileSync(reference+"/dist/routing-plan.js","globalThis.ROUTING_PLAN="+JSON.stringify(copy)+";");
+    assert.deepEqual(frame.report,auditWorkspace(reference));
+    rows.push(frame.report.counts);
+    frame.report.root="mutated";
+  }
+  assert.equal(rows.length,edits.length+1);
+  assert(rows.some(r=>r.spacing>0) && rows.some(r=>r.short>0) && rows.at(-1).short===0);
+  if (binary) assert(stats.local>0 && stats.full>1);
+  assert.equal(fs.readFileSync(file,"utf8"),base);
+}
+async function main() {
+  await check("");
+  await check(bin);
+  const good=edits[0];
+  for (const bad of [{base:1},{index:-1},{index:9999},{coords:[0,0,0,NaN]},
+                     {coords:[0,1]}, {fingerprint:"stale"}, {net:"ignored"}]) {
+    const stream=auditEdits(work,[{...good,...bad}]);
+    await stream.next();
+    await assert.rejects(stream.next(),/invalid or stale/);
+  }
+  const stream=auditEdits(work,[good]);
+  await stream.next();
+  fs.writeFileSync(file,base+"\n");
+  await assert.rejects(stream.next(),/workspace changed/);
+  fs.writeFileSync(file,before);
+}
+main().catch(e=>{console.error(e);process.exitCode=1;});

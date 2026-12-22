@@ -289,3 +289,84 @@ finding order. Each updated run reused 600,054 transformed wires in
 partially changed masters across six edits. After the initial 200,020
 endpoint checks each edit needed six exact endpoint checks. This result
 is specific to sparse local edits on a synthetic extension of the demo.
+
+### Interactive wire previews
+
+Use `auditEdits(work, edits, {rulesPath, stats})` for a sequence of
+top-level wire coordinate previews. The async generator emits the initial
+audit at sequence 0, then one complete report per edit. It accepts a
+sync or async iterable. Ending iteration releases its private worker.
+Each session starts from the on-disk workspace and discards all preview
+changes when it ends. No OA or routing plan writes are performed.
+
+```js
+const {auditEdits} = require("./plugins/virtuoso-floorplan/scripts/check_routing.js");
+const edits = [
+  {base:0, index:0, coords:[10,10,12,10]},
+  {base:1, index:0, coords:[10,11,12,11]}
+];
+for await (const {seq, fingerprint, report} of auditEdits(work, edits)) {
+  console.log(seq, fingerprint, report.counts);
+}
+```
+
+The CLI accepts the same records, one JSON object per line in a file
+or on stdin. Use the absolute release binary for native acceleration.
+
+```sh
+export FLOORPLAN_CORE_BIN="$PWD/target/release/floorplan-core"
+node plugins/virtuoso-floorplan/scripts/check_routing.js "$work/demo" --edits - <<'JSONL'
+{"base":0,"index":0,"coords":[10,10,12,10]}
+{"base":1,"index":0,"coords":[10,11,12,11]}
+JSONL
+```
+
+- `base` must be the last output sequence. Optionally echo the initial
+  `fingerprint` on each edit. `index` is the zero-based position in the
+  root master's wires. `coords` replaces x0, y0, x1, y1 together. Other
+  changes require a new session with the updated workspace.
+- A stale sequence, invalid coordinates, changed inputs or mismatched
+  fingerprint stop the session. The CLI returns 2 on errors, 1 if the
+  final report has violations and 0 for a clean final report.
+- Fingerprints cover the workspace path, model and plan files, calibration,
+  effective rules and native executable identity. Use stable snapshots.
+  Concurrent writers have no transaction isolation. Custom JS plans are
+  evaluated once and their external dependencies are outside the snapshot.
+- A clean width/spacing/short prefix and unchanged foreign nets allow
+  local connectivity updates. The first such edit builds a layer index of
+  other nets. A possible conflict, net switch, device plates or unsupported
+  target goes through the regular rule checks. A failed worker uses JS for
+  remaining edits. Inspect connectivityBackend on every report since the
+  JS checker has limited hierarchy support.
+- The stats object counts full rule passes and local passes. The latter
+  can still trigger an internal Rust graph rebuild. The preview retains
+  JSON transport, including the existing wire patch protocol.
+
+#### Preview measurements on the 100,000-wire demo extension
+
+Run the same local_workspace.cjs command above with a checker exporting
+auditEdits. The benchmark evaluates full audits, cached file rewrites,
+then previews, in that order. Each preview replaces the same coordinates
+as the corresponding file edit. It compares all seven reports by deep
+equality and checks that the routing file bytes remain unchanged. The
+initial plan is still loaded in full. Preview time includes two workspace
+fingerprint checks and worker communication, excluding saving to disk.
+
+Linux release run with Node 24.24.0, three processes per revision in
+new/old/old/new/new/old order, six edits per process. The Rust binary
+was unchanged. Each value below is the median across process medians.
+All six report digests matched 81e81731b185.
+
+| API | Previous edit ms | Current edit ms |
+|---|---:|---:|
+| Full audit with file rewrite | 551.04 | 569.22 |
+| Cached audit with file rewrite | 129.00 | 143.80 |
+| In-memory auditEdits preview | n/a | 19.41 |
+
+The initial preview request took 495.35 ms (median). The warm process
+medians were 18.95, 19.41 and 25.55 ms. Of 18 edits, 17 took under
+50 ms. The slowest took 63.78 ms. All six edits per run qualified
+for local reuse. The cached file path was 11.5% slower in this sample,
+with around 24 ms spent rewriting the plan. These are different
+workflows and this small sample cannot establish tail latency or
+production performance.
