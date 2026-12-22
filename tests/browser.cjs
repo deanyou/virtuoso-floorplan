@@ -14,6 +14,23 @@ async function main() {
   let server, browser;
   try {
     cmd("floorplan.py", "demo", "--work", work);
+    const large=process.env.FLOORPLAN_BROWSER_100K==="1";
+    if(large) {
+      const file=path.join(work,"dist/routing-plan.js");
+      const raw=fs.readFileSync(file,"utf8");
+      const plan=JSON.parse(raw.slice(raw.indexOf("{"),raw.lastIndexOf("}")+1));
+      const wires=plan.masters["demo/receiver"].wires;
+      for(let i=0;i<100000;i++) {
+        if(i<1024) {
+          const x=(i%32)*.2, y=2+Math.floor(i/32)*.2;
+          wires.push(["M6","GRID",x,y,x+.1,y,.08]);
+          continue;
+        }
+        const x=100+Math.floor(i/4)*20+i%4*2;
+        wires.push(["M3","LOCAL",x,100,x+2,100,.3]);
+      }
+      fs.writeFileSync(file,"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
+    }
     worker("bind");
     server = spawn(python, ["-B", path.join(root, "scripts/bridge.py"), "--work", work, "serve", "--port", "0"], { env, stdio: ["ignore", "pipe", "inherit"] });
     const lines = readline.createInterface({ input: server.stdout });
@@ -28,13 +45,19 @@ async function main() {
     page.on("pageerror", e => errors.push(e.message));
 
     // Audit the final drag position independently on a disposable copy.
+    const paint=()=>page.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done(true)))));
+    const start=performance.now();
     await page.goto(url);
+    await paint();
+    const loaded=performance.now();
     await page.locator("#toggleRouting").click();
+    await paint();
+    const overlay=performance.now();
     const file = path.join(work,"dist/routing-plan.js");
     const saved = fs.readFileSync(file,"utf8");
     const frames = [];
     page.on("response", response => {
-      if(response.url().endsWith("/api/wire-preview"))
+      if(response.url().endsWith("/api/wire-preview") && !response.request().postDataJSON().warm)
         frames.push({edit:response.request().postDataJSON(),result:response.json()});
     });
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
@@ -44,8 +67,11 @@ async function main() {
     await page.keyboard.down("Shift");
     await page.mouse.down();
     const ready = ()=>page.waitForFunction(()=>document.querySelector("#wirePreview")?.textContent.includes("通过"),null,{timeout:5000});
+    const first=performance.now();
     await page.mouse.move(x+10,y);
     await ready();
+    await paint();
+    const firstMs=performance.now()-first;
     await page.mouse.move(x+45,y+12,{steps:5});
     await page.mouse.up();
     await page.keyboard.up("Shift");
@@ -63,6 +89,44 @@ async function main() {
     fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
+    const timings=[];
+    let previous=frame;
+    for(const n of (large?[0,0,1,1,0,1]:[0,1])) {
+      await page.locator("#wirePreview").click();
+      const b=await page.locator("#svg [data-wire-layer=M4]").nth(n).boundingBox();
+      const cx=b.x+b.width/2, cy=b.y+b.height/2;
+      await page.mouse.move(cx,cy);
+      await page.keyboard.down("Shift");
+      await page.mouse.down();
+      const begin=performance.now();
+      await page.mouse.move(cx+16+timings.length,cy);
+      await page.mouse.up();
+      await page.keyboard.up("Shift");
+      await ready();
+      await paint();
+      timings.push(performance.now()-begin);
+      const last=frames.at(-1);
+      const current=await last.result;
+      assert.ok(current.reused);
+      assert.equal(current.seq,1);
+      assert.notEqual(previous.token,current.token);
+      previous=current;
+      const baseline=JSON.parse(saved.slice(saved.indexOf("{"),saved.lastIndexOf("}")+1));
+      const target=baseline.masters["demo/receiver"].wires[last.edit.index];
+      assert.equal(target[1],n?"INN":"INP");
+      target.splice(2,4,...last.edit.coords);
+      fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(baseline)+";");
+      assert.deepEqual(current.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
+    }
+    assert.equal(fs.readFileSync(file,"utf8"),saved);
+    if(large) {
+      assert.ok(previous.report.flattenedMetals>=100000);
+      assert.ok(await page.locator("#svg [data-wire-layer=M6]").count()>=1024);
+      console.log(JSON.stringify({load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+        visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
+      assert.deepEqual(errors,[]);
+      return;
+    }
     const postPreview = data=>page.request.post(url+"api/wire-preview",{data,headers:{"X-Floorplan":"1"}});
     assert.equal((await postPreview(edit)).status(),400); // replay
     assert.equal((await postPreview({...frames[0].edit,expected:[]})).status(),400);

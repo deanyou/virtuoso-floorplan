@@ -37,18 +37,36 @@
     if(custom)return {color:custom.color||"#94a3b8",label:custom.label||name};
     return DEFAULT_METALS[name] || {color:"#94a3b8",label:name};
   }
-  function activeLayerOrder(rt) {
-    const seen=new Set();
-    const order=[];
+  // Published wire arrays are replaced on reload. Keep painter order within
+  // each layer and skip whole offscreen runs before creating SVG nodes.
+  const routingCache=new WeakMap();
+  function routingIndex(rt) {
+    const wires=rt.wires||[];
+    const cached=routingCache.get(wires);
+    if(cached && cached.plan===routingPlan)return cached;
+    const layers=new Map();
+    for(const seg of wires) {
+      const [layer,,x,y,u,v,width]=seg;
+      if(!layers.has(layer))layers.set(layer,[]);
+      const runs=layers.get(layer);
+      let run=runs[runs.length-1];
+      if(!run || run.items.length===128) {
+        run={items:[],left:Infinity,right:-Infinity,top:Infinity,bottom:-Infinity};
+        runs.push(run);
+      }
+      run.items.push(seg);
+      run.left=Math.min(run.left,Math.min(x,u)-width/2);
+      run.right=Math.max(run.right,Math.max(x,u)+width/2);
+      run.top=Math.min(run.top,Math.min(y,v)-width/2);
+      run.bottom=Math.max(run.bottom,Math.max(y,v)+width/2);
+    }
     const preferred=routingPlan?.layerOrder || Object.keys(DEFAULT_METALS);
-    for(const lyr of preferred) {
-      if((rt.wires||[]).some(w=>w[0]===lyr)){seen.add(lyr);order.push(lyr);}
-    }
-    for(const w of rt.wires||[]) {
-      if(w[0] && !seen.has(w[0])){seen.add(w[0]);order.push(w[0]);}
-    }
-    return order;
+    const order=[...new Set([...preferred,...layers.keys()])].filter(k=>layers.has(k));
+    const index={layers,order,plan:routingPlan};
+    routingCache.set(wires,index);
+    return index;
   }
+  const activeLayerOrder=rt=>routingIndex(rt).order;
   const currentRouting=()=>routingPlan?.masters?.[current.master] || null;
   function expandBusExpr(expr) {
     const out=[];
@@ -162,27 +180,27 @@
     const activeNet=tracedNet?.name || null;
     const wg=el("g",{"data-routing-layer":"metals"},svg);
     const layerOrder=activeLayerOrder(rt);
-    const byLayer=new Map(layerOrder.map(l=>[l,[]]));
-    for(const w of rt.wires||[]) {
-      if(byLayer.has(w[0]))byLayer.get(w[0]).push(w);
-    }
+    const byLayer=routingIndex(rt).layers;
+    const vw=svg.clientWidth,vh=svg.clientHeight;
     for(const lyr of layerOrder) {
       if(hiddenLayers.has(lyr))continue;
       const col=metalStyle(lyr).color;
       const lg=el("g",{"data-metal":lyr},wg);
-      const list=byLayer.get(lyr);
+      const list=byLayer.get(lyr).filter(run=>
+        (run.right-cam.cx)*cam.s+vw/2>=-1.2 && (run.left-cam.cx)*cam.s<=vw/2 &&
+        (run.bottom-cam.cy)*cam.s+vh/2>=-1.2 && (run.top-cam.cy)*cam.s<=vh/2);
       for(let pass=0;pass<2;pass++) {
         if(pass===1 && !activeNet)break;
-        for(const seg of list) {
+        for(const run of list)for(const seg of run.items) {
           const [,net,x0,y0,x1,y1,width,role="sig"]=seg;
           const isHit=activeNet===net;
           if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
           const hw=width*0.5;
           const rx0=Math.min(x0,x1)-hw, ry0=Math.min(y0,y1)-hw;
           const rw=Math.abs(x1-x0)+width, rh=Math.abs(y1-y0)+width;
-          const [sx,sy]=screen(rx0,ry0);
+          const sx=(rx0-cam.cx)*cam.s+vw/2, sy=(ry0-cam.cy)*cam.s+vh/2;
           const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
-          if(sx+sw<0 || sy+sh<0 || sx>svg.clientWidth || sy>svg.clientHeight)continue;
+          if(sx+sw<0 || sy+sh<0 || sx>vw || sy>vh)continue;
           const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
           const op=activeNet?(isHit?0.98:0.10):baseOp;
           const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
@@ -895,6 +913,9 @@
   $("fit").onclick=()=>{cam=null;draw();};
   $("toggleRouting").onclick=()=>{
     showRouting=!showRouting;
+    if(showRouting && current===root && location.protocol==="http:")
+      fetch("/api/wire-preview",{method:"POST",headers:{"X-Floorplan":"1"},
+        body:JSON.stringify({warm:true})}).catch(()=>{});
     if(!showRouting && message.startsWith("正在高亮网络")) message="";
     draw();
   };

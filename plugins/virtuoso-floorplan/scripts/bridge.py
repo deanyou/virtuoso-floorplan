@@ -247,22 +247,38 @@ class WirePreview:
 
     def expire(self, proc, seq):
         with self.lock:
-            if self.proc is proc and self.seq == seq:
+            if self.proc is proc and self.version == seq:
                 self.close()
+
+    def exchange(self, coords, expected=None):
+        edit = dict(base=self.version, fingerprint=self.fingerprint,
+                    index=self.index, coords=coords)
+        if expected is not None:
+            edit["expected"] = expected
+        self.proc.stdin.write(json.dumps(edit, allow_nan=False).encode() + b"\n")
+        self.proc.stdin.flush()
+        frame = json.loads(self.proc.stdout.readline())
+        self.version += 1
+        require(frame["seq"] == self.version and frame["fingerprint"] == self.fingerprint,
+                "stale preview")
+        return frame
 
     def run(self, req):
         require(isinstance(req, dict), "invalid preview")
         with self.lock:
+            warm = req == {"warm": True}
             start = "token" not in req
             if not start:
-                require(self.proc and req["token"] == self.token and
+                require(self.proc and self.token and req["token"] == self.token and
                         req.get("base") == self.seq, "preview expired")
             try:
-                if start:
+                if self.proc and self.proc.poll() is not None:
                     self.close()
-                    self.token = uuid.uuid4().hex
-                    self.seq = 0
-                    self.index = req["index"]
+                    require(start, "preview expired")
+                cold = self.proc is None
+                if cold:
+                    self.version = self.seq = 0
+                    self.index = self.token = None
                     self.proc = subprocess.Popen(
                         ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--edits", "-"],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -271,28 +287,38 @@ class WirePreview:
                 deadline.daemon = True
                 deadline.start()
                 try:
-                    if start:
+                    if cold:
                         initial = json.loads(proc.stdout.readline())
-                        require(req["master"] == initial["report"]["root"], "wrong master")
+                        self.master = initial["report"]["root"]
                         self.fingerprint = initial["fingerprint"]
-                    edit = dict(base=self.seq, fingerprint=self.fingerprint,
-                                index=self.index, coords=req["coords"])
-                    if start:
-                        edit["expected"] = req["expected"]
-                    proc.stdin.write(json.dumps(edit, allow_nan=False).encode() + b"\n")
-                    proc.stdin.flush()
-                    frame = json.loads(proc.stdout.readline())
-                    self.seq += 1
-                    require(frame["seq"] == self.seq and frame["fingerprint"] == self.fingerprint,
-                            "stale preview")
+                    if not warm:
+                        expected = None
+                        if start:
+                            require(req["master"] == self.master, "wrong master")
+                            # Absolute moves replace the previous preview on the same
+                            # wire. Restore a different wire before switching targets.
+                            if self.index is not None and self.index == req["index"]:
+                                require(req["expected"] == self.original, "stale selection")
+                            else:
+                                if self.index is not None:
+                                    self.exchange(self.original[2:6])
+                                expected = self.original = req["expected"]
+                                require(isinstance(expected, list), "invalid selection")
+                                self.index = req["index"]
+                            self.seq = 0
+                            self.token = uuid.uuid4().hex
+                        frame = self.exchange(req["coords"], expected)
+                        self.seq += 1
                 finally:
                     deadline.cancel()
                 if self.timer:
                     self.timer.cancel()
-                self.timer = threading.Timer(30, self.expire, (proc, self.seq))
+                self.timer = threading.Timer(30, self.expire, (proc, self.version))
                 self.timer.daemon = True
                 self.timer.start()
-                return dict(token=self.token, seq=self.seq, report=frame["report"])
+                if warm:
+                    return {"ready": True}
+                return dict(reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.close()
                 raise ValueError("preview failed or workspace changed") from exc
