@@ -356,11 +356,18 @@ class WirePreview:
 
 
 class Handler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 30
+
     def reply_json(self, status, data, preview=False):
         payload = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         if preview and "report" in data:
+            self.send_header("Server-Timing", f"audit;dur={self.audit_ms:.3f}")
             # Let the UI paint the counts without waiting for all findings.
             report = data["report"]
             summary = dict(token=data["token"], seq=data["seq"],
@@ -407,6 +414,12 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        # Do not reuse a socket with an unread or ambiguously framed body.
+        reusable = not self.close_connection
+        self.close_connection = True
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            self.send_error(400, "expected a single Content-Length")
+            return
         origin = self.headers.get("Origin")
         if not self.valid_host() or (origin and origin != "http://" + self.headers["Host"]) or self.headers.get("X-Floorplan") != "1":
             return self.reply_json(403, {"error": "same-origin request required"})
@@ -414,8 +427,14 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 require(0 < size <= 8192, "invalid preview length")
-                return self.reply_json(200, self.server.preview.run(
-                    decode_preview(self.rfile.read(size), self.headers.get_content_type())), preview=True)
+                payload = self.rfile.read(size)
+                require(len(payload) == size, "incomplete preview")
+                request = decode_preview(payload, self.headers.get_content_type())
+                started = time.perf_counter()
+                result = self.server.preview.run(request)
+                self.audit_ms = (time.perf_counter() - started) * 1000
+                self.close_connection = not reusable
+                return self.reply_json(200, result, preview=True)
             except (ValueError, TypeError) as exc:
                 return self.reply_json(400, {"error": str(exc)})
         return self.api(urlsplit(self.path).path, True)

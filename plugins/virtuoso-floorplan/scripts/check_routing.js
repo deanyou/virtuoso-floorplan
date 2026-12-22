@@ -309,20 +309,50 @@ function sameWire(a,b) {
 
 // A preview session owns its plan, worker and geometry. Never publish its
 // uncommitted coordinates into the workspace or the shared report cache.
+// Reuse the digest of the immutable on-disk plan only after comparing every
+// byte. Timestamps alone cannot detect same-size replacements on all mounts.
+function planVerifier(file) {
+  const original=fs.readFileSync(file);
+  const digest=require("node:crypto").createHash("sha256").update(original).digest("hex");
+  const scratch=Buffer.allocUnsafe(Math.min(original.length+1,256*1024));
+  function verify() {
+    const fd=fs.openSync(file,"r");
+    try {
+      let offset=0;
+      for (;;) {
+        const count=fs.readSync(fd,scratch,0,scratch.length,null);
+        if (!count) {
+          if (offset===original.length)return;
+          break;
+        }
+        if (!scratch.subarray(0,count).equals(original.subarray(offset,offset+count)))break;
+        offset+=count;
+      }
+      throw new Error("workspace changed; restart auditEdits");
+    } finally {fs.closeSync(fd);}
+  }
+  return {digest,verify};
+}
+
 async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
   const dist = path.resolve(work,"dist");
   const files = ["design","initial-plan","reviewed-placement","geometry","shared-layout",
     "placement-review","physical-layout","physical-plan","routing-plan"].map(x=>x+".js");
   files.push("pcell-calibration.json","signoff-config.json");
+  const planPath=path.join(dist,"routing-plan.js");
+  const verifier=fs.statSync(planPath,{throwIfNoEntry:false})?.size>=262144
+    ? planVerifier(planPath) : null;
+  if(verifier)files.splice(files.indexOf("routing-plan.js"),1);
   const binary = process.env.FLOORPLAN_CORE_BIN;
   const fingerprint = () => {
     const stat = binary && fs.statSync(binary,{bigint:true,throwIfNoEntry:false});
     return require("node:crypto").createHash("sha256")
-      .update(JSON.stringify([dist,snapshot(dist,files),loadRules(rulesPath,dist),binary,
+      .update(JSON.stringify([dist,snapshot(dist,files),verifier?.digest,loadRules(rulesPath,dist),binary,
         stat ? String(stat.ino)+"/"+stat.ctimeNs : null])).digest("hex");
   };
   const base = fingerprint();
   function verify() {
+    verifier?.verify();
     if (binary !== process.env.FLOORPLAN_CORE_BIN || fingerprint() !== base)
       throw new Error("workspace changed; restart auditEdits");
   }

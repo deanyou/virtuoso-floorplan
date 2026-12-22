@@ -72,6 +72,17 @@ async function main() {
   await stream.next();
   fs.writeFileSync(file,base+"\n");
   await assert.rejects(stream.next(),/workspace changed/);
+  // Exercise the large-file verifier at a chunk boundary and at EOF.
+  const padded=base+" ".repeat(524288);
+  for(const pos of [262143,262144,padded.length-1]) {
+    fs.writeFileSync(file,padded);
+    const stat=fs.statSync(file);
+    const edits=auditEdits(work,[good]);
+    await edits.next();
+    fs.writeFileSync(file,padded.slice(0,pos)+"\t"+padded.slice(pos+1));
+    fs.utimesSync(file,stat.atime,stat.mtime);
+    await assert.rejects(edits.next(),/workspace changed/);
+  }
   fs.writeFileSync(file,before);
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

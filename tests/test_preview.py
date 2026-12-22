@@ -67,3 +67,42 @@ def test_preview_worker_exit(tmp_path):
     rows = run(str(shim))
     assert [r["connectivityBackend"] for r in rows] == ["rust", "js", "js"]
     assert rows[1:] == run("")[1:]
+
+
+def test_preview_keepalive_and_bad_frame(tmp_path, monkeypatch):
+    import http.client
+    import threading
+    import bridge
+
+    tmp_path = tmp_path / "work"
+    publish(tmp_path)
+    monkeypatch.setattr(bridge, "HERE", tmp_path)
+    monkeypatch.setenv("FLOORPLAN_INDEX_FILE", "")
+    with bridge.ThreadingHTTPServer(("127.0.0.1", 0), bridge.Handler) as server:
+        server.preview = bridge.WirePreview()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        client = http.client.HTTPConnection(*server.server_address, timeout=10)
+        try:
+            headers = {"X-Floorplan": "1", "Content-Type": "application/json"}
+            client.connect()
+            socket = client.sock
+            for _ in range(2):
+                client.request("POST", "/api/wire-preview", '{"warm":true}', headers)
+                response = client.getresponse()
+                assert response.status == 200
+                assert json.loads(response.read()) == {"ready": True}
+                assert client.sock is socket
+            client.putrequest("POST", "/api/wire-preview")
+            client.putheader("X-Floorplan", "1")
+            client.putheader("Content-Length", "2")
+            client.putheader("Content-Length", "3")
+            client.endheaders(b"{}")
+            response = client.getresponse()
+            assert response.status == 400 and response.will_close
+            response.read()
+        finally:
+            client.close()
+            server.shutdown()
+            thread.join()
+            server.preview.close()

@@ -782,9 +782,13 @@
     const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
     if(dx===p.dx && dy===p.dy)return;
     p.dx=dx;p.dy=dy;
-    p.ghost.setAttribute("transform","translate("+dx+" "+dy+")");
+    // Coalesce visual updates only. Start the audit in the input task.
+    if(!p.paint)p.paint=requestAnimationFrame(()=>{
+      p.paint=null;
+      if(preview===p)p.ghost.setAttribute("transform","translate("+p.dx+" "+p.dy+")");
+    });
     p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
-    p.status.textContent="只读预览 · 检查中…";
+    if(!p.busy)p.status.textContent="只读预览 · 检查中…";
     auditMove(p);
   }
   svg.addEventListener("pointerdown",ev=>{

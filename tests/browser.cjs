@@ -70,6 +70,7 @@ async function main() {
           coords:[0,1,2,3].map(i=>buf.readDoubleLE(24+i*8))};
       } else edit=request.postDataJSON();
       if(!edit.warm && response.ok())frames.push({edit,binary,
+        serverMs:Number(response.headers()["server-timing"].split("dur=")[1]),
         summary:JSON.parse(response.headers()["x-floorplan-preview"]),result:response.json()});
     });
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
@@ -107,11 +108,12 @@ async function main() {
     fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
-    const timings=[];
+    const timings=[],serverMs=[];
     // Also track in-page pointer delivery to the next rendering opportunity
     // after the audited summary. Keep the existing two-frame E2E timer.
     await page.evaluate(()=>{
       window.dragSamples=[];
+      window.auditSamples=[];
       let start;
       document.addEventListener("pointermove",e=>{
         if(e.buttons===1 && e.shiftKey)start=performance.now();
@@ -119,6 +121,7 @@ async function main() {
       new MutationObserver(()=>{
         if(start && document.querySelector("#wirePreview")?.textContent.includes("通过")){
           const t=start;
+          window.auditSamples.push(performance.now()-start);
           start=0;
           requestAnimationFrame(()=>window.dragSamples.push(performance.now()-t));
         }
@@ -140,6 +143,8 @@ async function main() {
       await paint();
       timings.push(performance.now()-begin);
       const last=frames.at(-1);
+      assert.ok(Number.isFinite(last.serverMs));
+      serverMs.push(last.serverMs);
       const current=await last.result;
       checkSummary(last,current);
       assert.ok(current.reused);
@@ -157,11 +162,12 @@ async function main() {
     if(large) {
       assert.ok(previous.report.flattenedMetals>=100000);
       assert.ok(await page.locator("#svg [data-wire-layer=M6]").count()>=1024);
+      const auditMs=await page.evaluate(()=>window.auditSamples);
       const renderReady=await page.evaluate(()=>window.dragSamples);
       assert.equal(renderReady.length,timings.length);
       if(process.env.EXPECT_INDEX_HIT)assert.equal(frame.indexHit,process.env.EXPECT_INDEX_HIT==="yes");
       assert.equal(previous.report.connectivityBackend,"rust");
-      console.log(JSON.stringify({renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
