@@ -411,3 +411,30 @@ includes Playwright dispatch and two animation frames after the result.
 The separate renderReady array measures pointer delivery to the next
 animation callback after the result reaches the DOM. It excludes display
 scanout and does not replace the end-to-end measurement.
+
+### Measuring presentation separately from the test harness
+
+Set `EXPECT_PRESENTATION=1` for the large Chromium runs above to require one
+Element Timing presentation sample per timed drag. Each new result label
+has a unique elementtiming identifier. Its block-level text is the audited
+result, not the pending message or the wire ghost. Unsupported browsers
+can still run the regular benchmark without this flag. Missing presentation
+entries are never replaced with animation callback times.
+
+- `presentationMs` measures the first movement event's timeStamp to the
+  matching text entry's presentationTime on the browser performance clock.
+  This is browser-reported frame presentation. Headless runs have no
+  physical display. Measuring panel scanout or pixel response requires
+  external equipment.
+- `rawSamples` counts drags where the first event was pointerrawupdate.
+  Each timed drag has one movement. The capture listener ignores the
+  corresponding pointermove after that first sample.
+- `auditMs` and `renderReady` start at event delivery, ending at summary
+  DOM mutation and the following animation callback respectively.
+- `timings` retains the original Playwright clock, starting before mouse
+  movement and ending after release, result detection and two animation
+  frames. Keep this metric when comparing to the 50 ms end-to-end target.
+
+Use the same measurement harness on both revisions. For revisions without
+Element Timing labels, instrument only the label creation in the baseline
+and leave its event handling and drawing code unchanged.

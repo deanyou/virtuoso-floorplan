@@ -41,6 +41,10 @@ async function main() {
     browser = await chromium.launch({ ...(process.env.FLOORPLAN_BROWSER_BIN
       ? { executablePath: process.env.FLOORPLAN_BROWSER_BIN } : { channel: "chrome" }), headless: true });
     const page = await browser.newPage({ viewport: { width: 1520, height: 940 } });
+    // Exercise the pointermove fallback on the standard default-mode run.
+    if(!large && !process.env.FLOORPLAN_CORE_BIN)await page.addInitScript(()=>{
+      document.addEventListener("pointerrawupdate",event=>event.stopImmediatePropagation(),true);
+    });
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
 
@@ -76,7 +80,9 @@ async function main() {
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
     const box = await wire.boundingBox();
     const x = box.x+box.width/2, y = box.y+box.height/2;
+    if(!large)assert.equal(await wire.locator("title").count(),0);
     await page.mouse.move(x,y);
+    if(!large)assert.match(await wire.locator("title").textContent({timeout:2000}),/Shift/);
     await page.keyboard.down("Shift");
     await page.mouse.down();
     const ready = ()=>page.waitForFunction(()=>document.querySelector("#wirePreview")?.textContent.includes("通过"),null,{timeout:5000});
@@ -114,13 +120,38 @@ async function main() {
     await page.evaluate(()=>{
       window.dragSamples=[];
       window.auditSamples=[];
-      let start;
-      document.addEventListener("pointermove",e=>{
-        if(e.buttons===1 && e.shiftKey)start=performance.now();
-      },true);
+      window.presentations=[];
+      const inputs=new Map();
+      let start,eventTime;
+      if(PerformanceObserver.supportedEntryTypes.includes("element")) {
+        new PerformanceObserver(list=>{
+          for(const entry of list.getEntries()) {
+            const input=inputs.get(entry.identifier);
+            if(input===undefined || !(entry.presentationTime>0))continue;
+            window.presentations.push(entry.presentationTime-input);
+            inputs.delete(entry.identifier);
+          }
+        }).observe({type:"element"});
+      }
+      // Each timed drag has one move. Record the earliest delivered event
+      // and ignore a later frame-aligned duplicate of a raw sample.
+      let armed=false;
+      window.rawSamples=0;
+      document.addEventListener("pointerdown",()=>{armed=true;},true);
+      function capture(e) {
+        if(!armed || e.buttons!==1 || !e.shiftKey)return;
+        armed=false;
+        if(e.type==="pointerrawupdate")window.rawSamples++;
+        start=performance.now();
+        eventTime=e.timeStamp;
+      }
+      document.addEventListener("pointerrawupdate",capture,true);
+      document.addEventListener("pointermove",capture,true);
       new MutationObserver(()=>{
         if(start && document.querySelector("#wirePreview")?.textContent.includes("通过")){
           const t=start;
+          const label=document.querySelector("#wirePreview [elementtiming]");
+          if(label)inputs.set(label.getAttribute("elementtiming"),eventTime);
           window.auditSamples.push(performance.now()-start);
           start=0;
           requestAnimationFrame(()=>window.dragSamples.push(performance.now()-t));
@@ -162,12 +193,18 @@ async function main() {
     if(large) {
       assert.ok(previous.report.flattenedMetals>=100000);
       assert.ok(await page.locator("#svg [data-wire-layer=M6]").count()>=1024);
+      const rawSamples=await page.evaluate(()=>window.rawSamples);
+      const presentationMs=await page.evaluate(()=>window.presentations);
+      if(process.env.EXPECT_PRESENTATION==="1"){
+        assert.equal(presentationMs.length,timings.length);
+        assert.ok(presentationMs.every(ms=>Number.isFinite(ms) && ms>=0));
+      }
       const auditMs=await page.evaluate(()=>window.auditSamples);
       const renderReady=await page.evaluate(()=>window.dragSamples);
       assert.equal(renderReady.length,timings.length);
       if(process.env.EXPECT_INDEX_HIT)assert.equal(frame.indexHit,process.env.EXPECT_INDEX_HIT==="yes");
       assert.equal(previous.report.connectivityBackend,"rust");
-      console.log(JSON.stringify({serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;

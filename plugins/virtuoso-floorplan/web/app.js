@@ -45,8 +45,8 @@
     const cached=routingCache.get(wires);
     if(cached && cached.plan===routingPlan)return cached;
     const layers=new Map();
-    for(const seg of wires) {
-      const [layer,,x,y,u,v,width]=seg;
+    for(let i=0;i<wires.length;i++) {
+      const seg=wires[i],layer=seg[0],x=seg[2],y=seg[3],u=seg[4],v=seg[5],width=seg[6];
       if(!layers.has(layer))layers.set(layer,[]);
       const runs=layers.get(layer);
       let run=runs[runs.length-1];
@@ -54,7 +54,7 @@
         run={items:[],left:Infinity,right:-Infinity,top:Infinity,bottom:-Infinity};
         runs.push(run);
       }
-      run.items.push(seg);
+      run.items.push(i);
       run.left=Math.min(run.left,Math.min(x,u)-width/2);
       run.right=Math.max(run.right,Math.max(x,u)+width/2);
       run.top=Math.min(run.top,Math.min(y,v)-width/2);
@@ -188,7 +188,8 @@
       for(const lyr of layerOrder) {
         if(hiddenLayers.has(lyr))continue;
         const col=metalStyle(lyr).color;
-        const lg=el("g",{"data-metal":lyr},wg);
+        const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
+        const lg=el("g",{"data-metal":lyr,fill:col,"fill-opacity":activeNet ? .10:baseOp,stroke:"none"},wg);
         const list=byLayer.get(lyr).filter(run=>
           (run.right-cam.cx)*cam.s+vw/2>=-1.2 && (run.left-cam.cx)*cam.s<=vw/2 &&
           (run.bottom-cam.cy)*cam.s+vh/2>=-1.2 && (run.top-cam.cy)*cam.s<=vh/2);
@@ -196,8 +197,9 @@
           if(pass===1 && !activeNet)break;
           for(const run of list) {
             if(performance.now()>=deadline)yield;
-            for(const seg of run.items) {
-              const [,net,x0,y0,x1,y1,width,role="sig"]=seg;
+            for(const index of run.items) {
+              const seg=rt.wires[index];
+              const [,net,x0,y0,x1,y1,width]=seg;
               const isHit=activeNet===net;
               if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
               const hw=width*0.5;
@@ -206,12 +208,22 @@
               const sx=(rx0-cam.cx)*cam.s+vw/2, sy=(ry0-cam.cy)*cam.s+vh/2;
               const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
               if(sx+sw<0 || sy+sh<0 || sx>vw || sy>vh)continue;
-              const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
-              const op=activeNet?(isHit?0.98:0.10):baseOp;
-              const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
-                stroke:isHit?col:"none","stroke-width":isHit?1.2:0,"data-route-net":net,"data-wire-layer":lyr},lg);
+              const r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+              r.setAttribute("x",sx);
+              r.setAttribute("y",sy);
+              r.setAttribute("width",sw);
+              r.setAttribute("height",sh);
+              r.setAttribute("data-route-net",net);
+              r.setAttribute("data-wire-layer",lyr);
+              if(isHit) {
+                r.setAttribute("fill","#fff3a1");
+                r.setAttribute("fill-opacity",.98);
+                r.setAttribute("stroke",col);
+                r.setAttribute("stroke-width",1.2);
+              }
               r.wireSegment=seg;
-              el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm"+(current===root?" · Shift 拖动只读预览":""));
+              r.wireIndex=index;
+              lg.append(r);
             }
           }
         }
@@ -232,8 +244,8 @@
         const vsz=Number.isFinite(vszRaw)?vszRaw:(vtype==="VIA56"?0.36:0.26);
         const isHit=activeNet===net;
         if(activeNet && !isHit && cam.s<2.8)continue;
-        const [sx,sy]=screen(vx,vy);
-        if(sx<-4 || sy<-4 || sx>svg.clientWidth+4 || sy>svg.clientHeight+4)continue;
+        const sx=(vx-cam.cx)*cam.s+vw/2,sy=(vy-cam.cy)*cam.s+vh/2;
+        if(sx<-4 || sy<-4 || sx>vw+4 || sy>vh+4)continue;
         const s=Math.max(2.0,vsz*cam.s);
         el("rect",{x:sx-s/2,y:sy-s/2,width:s,height:s,fill:isHit?"#fff8b8":"#ffffff",
           "fill-opacity":activeNet?(isHit?0.98:0.14):0.88,stroke:"#0f172a","stroke-width":0.5},vg);
@@ -246,8 +258,8 @@
       const overlaps=(box)=>placed.some(p=>box[0]<p[2] && box[2]>p[0] && box[1]<p[3] && box[3]>p[1]);
       const orderedPorts=[...rt.ports].sort((a,c)=>a.y-c.y || a.x-c.x);
       for(const p of orderedPorts) {
-        const [sx,sy]=screen(p.x,p.y);
-        if(sx<-20 || sy<-20 || sx>svg.clientWidth+20 || sy>svg.clientHeight+20)continue;
+        const sx=(p.x-cam.cx)*cam.s+vw/2,sy=(p.y-cam.cy)*cam.s+vh/2;
+        if(sx<-20 || sy<-20 || sx>vw+20 || sy>vh+20)continue;
         const isHit=activeNet===p.net, dim=activeNet && !isHit;
         const g=el("g",{"data-route-net":p.net,"data-port":p.name},pg);
         el("title",{},g,"Port "+p.name+" ("+p.layer+") · net="+p.net);
@@ -697,7 +709,14 @@
     if(!ev.repeat)transform(ev.ctrlKey?"vertical":ev.shiftKey?"horizontal":"clockwise");
   },true);
   // Keep the saved model untouched. Coalesce moves while one audit is in flight.
-  let preview=null;
+  // Build tooltips only for wires the pointer actually reaches.
+  svg.addEventListener("pointerover",({target})=>{
+    if(!target.wireSegment || target.firstChild)return;
+    const [layer,net,,,,,width,role="sig"]=target.wireSegment;
+    el("title",{},target,net+" · "+layer+" ("+role+") · 宽 "+fmt(width,2)+" µm"+
+      (current===root?" · Shift 拖动只读预览":""));
+  });
+  let preview=null, presented=0;
   function clearPreview() {
     if(!preview)return;
     preview.ghost.remove();
@@ -770,7 +789,11 @@
         p.session={token,base:seq};
         if(preview!==p || p.next)continue;
         const counts=Object.entries(report.counts).filter(([,n])=>n).map(([k,n])=>k+" "+n);
-        p.status.textContent="只读预览 · "+(report.ok?"通过":"未通过")+" "+counts.join(" · ")+" ×";
+        const label=document.createElement("span");
+        label.style.display="block";
+        label.setAttribute("elementtiming","wire-result-"+(++presented));
+        label.textContent="只读预览 · "+(report.ok?"通过":"未通过")+" "+counts.join(" · ")+" ×";
+        p.status.replaceChildren(label);
       }
     } catch {
       p.pid=null;
@@ -799,6 +822,7 @@
     ev.stopImmediatePropagation();
     const ghost=ev.target.cloneNode(false);
     ghost.style.cssText="pointer-events:none;stroke:white;stroke-dasharray:4 2;fill-opacity:.5";
+    if(!ghost.hasAttribute("fill"))ghost.setAttribute("fill",metalStyle(seg[0]).color);
     svg.append(ghost);
     const status=document.createElement("button");
     status.id="wirePreview";
@@ -806,11 +830,20 @@
     status.onclick=clearPreview;
     document.body.append(status);
     preview={pid:ev.pointerId,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,ghost,status,
-      dx:0,dy:0,session:{master:root.master,index:currentRouting().wires.indexOf(seg),expected:seg}};
+      dx:0,dy:0,session:{master:root.master,index:ev.target.wireIndex,expected:seg}};
     svg.setPointerCapture(ev.pointerId);
     status.textContent="移动导线以预览 · 不保存 ×";
   });
-  svg.addEventListener("pointermove",ev=>{if(preview?.pid===ev.pointerId)moveWire(ev);});
+  // Raw updates may precede frame-aligned pointermove. Ignore the duplicate
+  // move (and older coalesced coordinates) once a raw sample has arrived.
+  svg.addEventListener("pointerrawupdate",ev=>{
+    if(preview?.pid!==ev.pointerId)return;
+    preview.raw=true;
+    moveWire(ev);
+  },{passive:true});
+  svg.addEventListener("pointermove",ev=>{
+    if(preview?.pid===ev.pointerId && !preview.raw)moveWire(ev);
+  });
   svg.addEventListener("pointerup",ev=>{
     if(preview?.pid===ev.pointerId){
       moveWire(ev);
