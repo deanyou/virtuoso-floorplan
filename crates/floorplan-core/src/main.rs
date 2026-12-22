@@ -12,7 +12,7 @@ fn worker() -> io::Result<()> {
         let line = line?;
         let result = match serde_json::from_str::<workspace::Audit>(&line) {
             Ok(a) if a.schema == "workspace-frame-v1" => frames
-                .apply(a, &mut cache)
+                .apply(a, &mut cache, line.as_bytes())
                 .unwrap_or_else(|| serde_json::json!({"resync":true})),
             Ok(a) if a.schema == "workspace-routing-v1" && a.valid() => {
                 if a.reuse_nets {

@@ -182,34 +182,49 @@
     const layerOrder=activeLayerOrder(rt);
     const byLayer=routingIndex(rt).layers;
     const vw=svg.clientWidth,vh=svg.clientHeight;
-    for(const lyr of layerOrder) {
-      if(hiddenLayers.has(lyr))continue;
-      const col=metalStyle(lyr).color;
-      const lg=el("g",{"data-metal":lyr},wg);
-      const list=byLayer.get(lyr).filter(run=>
-        (run.right-cam.cx)*cam.s+vw/2>=-1.2 && (run.left-cam.cx)*cam.s<=vw/2 &&
-        (run.bottom-cam.cy)*cam.s+vh/2>=-1.2 && (run.top-cam.cy)*cam.s<=vh/2);
-      for(let pass=0;pass<2;pass++) {
-        if(pass===1 && !activeNet)break;
-        for(const run of list)for(const seg of run.items) {
-          const [,net,x0,y0,x1,y1,width,role="sig"]=seg;
-          const isHit=activeNet===net;
-          if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
-          const hw=width*0.5;
-          const rx0=Math.min(x0,x1)-hw, ry0=Math.min(y0,y1)-hw;
-          const rw=Math.abs(x1-x0)+width, rh=Math.abs(y1-y0)+width;
-          const sx=(rx0-cam.cx)*cam.s+vw/2, sy=(ry0-cam.cy)*cam.s+vh/2;
-          const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
-          if(sx+sw<0 || sy+sh<0 || sx>vw || sy>vh)continue;
-          const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
-          const op=activeNet?(isHit?0.98:0.10):baseOp;
-          const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
-            stroke:isHit?col:"none","stroke-width":isHit?1.2:0,"data-route-net":net,"data-wire-layer":lyr},lg);
-          r.wireSegment=seg;
-          el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm"+(current===root?" · Shift 拖动只读预览":""));
+    // Retain SVG ordering across frames. A redraw detaches the old group.
+    let deadline;
+    function* paintRuns() {
+      for(const lyr of layerOrder) {
+        if(hiddenLayers.has(lyr))continue;
+        const col=metalStyle(lyr).color;
+        const lg=el("g",{"data-metal":lyr},wg);
+        const list=byLayer.get(lyr).filter(run=>
+          (run.right-cam.cx)*cam.s+vw/2>=-1.2 && (run.left-cam.cx)*cam.s<=vw/2 &&
+          (run.bottom-cam.cy)*cam.s+vh/2>=-1.2 && (run.top-cam.cy)*cam.s<=vh/2);
+        for(let pass=0;pass<2;pass++) {
+          if(pass===1 && !activeNet)break;
+          for(const run of list) {
+            if(performance.now()>=deadline)yield;
+            for(const seg of run.items) {
+              const [,net,x0,y0,x1,y1,width,role="sig"]=seg;
+              const isHit=activeNet===net;
+              if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
+              const hw=width*0.5;
+              const rx0=Math.min(x0,x1)-hw, ry0=Math.min(y0,y1)-hw;
+              const rw=Math.abs(x1-x0)+width, rh=Math.abs(y1-y0)+width;
+              const sx=(rx0-cam.cx)*cam.s+vw/2, sy=(ry0-cam.cy)*cam.s+vh/2;
+              const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
+              if(sx+sw<0 || sy+sh<0 || sx>vw || sy>vh)continue;
+              const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
+              const op=activeNet?(isHit?0.98:0.10):baseOp;
+              const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
+                stroke:isHit?col:"none","stroke-width":isHit?1.2:0,"data-route-net":net,"data-wire-layer":lyr},lg);
+              r.wireSegment=seg;
+              el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm"+(current===root?" · Shift 拖动只读预览":""));
+            }
+          }
         }
       }
     }
+    const runs=paintRuns();
+    function paintFrame() {
+      if(!wg.isConnected)return;
+      deadline=performance.now()+6;
+      if(!runs.next().done)requestAnimationFrame(paintFrame);
+      else wg.dataset.complete="1";
+    }
+    paintFrame();
     if(!hiddenLayers.has("VIA") && (cam.s>=1.8 || activeNet) && rt.vias?.length) {
       const vg=el("g",{"data-routing-layer":"vias","pointer-events":"none"},svg);
       for(const v of rt.vias) {
@@ -724,6 +739,15 @@
       decoder.postMessage(bytes,[bytes,port2]);
     });
   }
+  function previewPayload(session,coords) {
+    if(!session.token || session.base>0xffffffff)return JSON.stringify({...session,coords});
+    const view=new DataView(new ArrayBuffer(56));
+    view.setUint32(0,0x46504431); // FPD1, UUID, sequence, four doubles
+    for(let i=0;i<16;i++)view.setUint8(4+i,parseInt(session.token.slice(i*2,i*2+2),16));
+    view.setUint32(20,session.base,true);
+    coords.forEach((v,i)=>view.setFloat64(24+i*8,v,true));
+    return view.buffer;
+  }
   async function auditMove(p) {
     if(p.busy)return;
     p.busy=true;
@@ -731,9 +755,10 @@
       while(preview===p && p.next) {
         const coords=p.next;
         p.next=null;
+        const body=previewPayload(p.session,coords);
         const response=await fetch("/api/wire-preview",{
-          method:"POST",headers:{"X-Floorplan":"1","Content-Type":"application/json"},
-          body:JSON.stringify({...p.session,coords})
+          method:"POST",body,headers:{"X-Floorplan":"1",
+            "Content-Type":typeof body==="string"?"application/json":"application/octet-stream"}
         });
         if(!response.ok)throw Error();
         const {token,seq,report}=await readPreview(response);

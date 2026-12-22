@@ -51,14 +51,25 @@ async function main() {
     await paint();
     const loaded=performance.now();
     await page.locator("#toggleRouting").click();
+    await page.waitForSelector('[data-routing-layer="metals"][data-complete="1"]',{state:"attached"});
     await paint();
     const overlay=performance.now();
     const file = path.join(work,"dist/routing-plan.js");
     const saved = fs.readFileSync(file,"utf8");
     const frames = [];
     page.on("response", response => {
-      if(response.url().endsWith("/api/wire-preview") && !response.request().postDataJSON().warm)
-        frames.push({edit:response.request().postDataJSON(),result:response.json()});
+      if(!response.url().endsWith("/api/wire-preview"))return;
+      const request=response.request();
+      const binary=request.headers()["content-type"]==="application/octet-stream";
+      let edit;
+      if(binary) {
+        const buf=request.postDataBuffer();
+        assert.equal(buf.length,56);
+        assert.equal(buf.toString("ascii",0,4),"FPD1");
+        edit={token:buf.toString("hex",4,20),base:buf.readUInt32LE(20),
+          coords:[0,1,2,3].map(i=>buf.readDoubleLE(24+i*8))};
+      } else edit=request.postDataJSON();
+      if(!edit.warm)frames.push({edit,binary,result:response.json()});
     });
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
     const box = await wire.boundingBox();
@@ -77,6 +88,7 @@ async function main() {
     await page.keyboard.up("Shift");
     await ready();
     assert.ok(frames.length>=2);
+    assert.ok(frames.at(-1).binary);
     const {edit,result} = frames.at(-1);
     const frame = await result;
     assert.equal(frame.seq,frames.length);
@@ -90,6 +102,22 @@ async function main() {
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
     const timings=[];
+    // Also track in-page pointer delivery to the next rendering opportunity
+    // after the audited summary. Keep the existing two-frame E2E timer.
+    await page.evaluate(()=>{
+      window.dragSamples=[];
+      let start;
+      document.addEventListener("pointermove",e=>{
+        if(e.buttons===1 && e.shiftKey)start=performance.now();
+      },true);
+      new MutationObserver(()=>{
+        if(start && document.querySelector("#wirePreview")?.textContent.includes("通过")){
+          const t=start;
+          start=0;
+          requestAnimationFrame(()=>window.dragSamples.push(performance.now()-t));
+        }
+      }).observe(document.body,{childList:true,subtree:true});
+    });
     let previous=frame;
     for(const n of (large?[0,0,1,1,0,1]:[0,1])) {
       await page.locator("#wirePreview").click();
@@ -122,11 +150,18 @@ async function main() {
     if(large) {
       assert.ok(previous.report.flattenedMetals>=100000);
       assert.ok(await page.locator("#svg [data-wire-layer=M6]").count()>=1024);
-      console.log(JSON.stringify({load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      const renderReady=await page.evaluate(()=>window.dragSamples);
+      assert.equal(renderReady.length,timings.length);
+      if(process.env.EXPECT_INDEX_HIT)assert.equal(frame.indexHit,process.env.EXPECT_INDEX_HIT==="yes");
+      assert.equal(previous.report.connectivityBackend,"rust");
+      console.log(JSON.stringify({renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
     }
+    const malformed=await page.request.post(url+"api/wire-preview",{
+      data:Buffer.alloc(56),headers:{"X-Floorplan":"1","Content-Type":"application/octet-stream"}});
+    assert.equal(malformed.status(),400);
     const postPreview = data=>page.request.post(url+"api/wire-preview",{data,headers:{"X-Floorplan":"1"}});
     assert.equal((await postPreview(edit)).status(),400); // replay
     assert.equal((await postPreview({...frames[0].edit,expected:[]})).status(),400);

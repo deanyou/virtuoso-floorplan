@@ -380,10 +380,19 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       const target = input.nets.find(n=>n.net===net);
       if (!target) return yield* full();
       fast.target = target;
-      fast.positions = new Map();
-      let j = 0;
-      for (let i=0;i<wires.length;i++) if (wires[i][1]===net) fast.positions.set(i,j++);
-      fast.foreign = new Map();
+      fast.targets ??= new Map();
+      const saved = fast.targets.get(net);
+      if (saved) {
+        fast.positions = saved.positions;
+        fast.foreign = saved.foreign;
+      } else {
+        fast.positions = new Map();
+        let j = 0;
+        for (let i=0;i<wires.length;i++) if (wires[i][1]===net) fast.positions.set(i,j++);
+        fast.foreign = new Map();
+        if (fast.targets.size>=4) fast.targets.delete(fast.targets.keys().next().value);
+        fast.targets.set(net,{positions:fast.positions,foreign:fast.foreign});
+      }
       input.metals = [];
     }
     // Only the moved layer can acquire a new spacing or short violation.
@@ -446,7 +455,7 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
   stats.full=stats.local=0;
   for await (const report of drive(jobs(),owner,binary)) {
     verify();
-    yield {seq,fingerprint:base,report};
+    yield {seq,fingerprint:base,report,...(owner.stats.diskHit ? {indexHit:true} : {})};
   }
 }
 
@@ -487,6 +496,13 @@ async function* drive(jobs,cache,binary) {
   child.stdout.on("error", stop);
   let previous = new Map(), seq = 0, legacy = false;
   async function exchange(frame) {
+    // Serde accepts Wire as a field-order tuple. Avoid repeating field names
+    // and redundant endpoint coordinates in the initial large worker frame.
+    if (frame.schema==="workspace-frame-v1" && !frame.base) {
+      frame={...frame,nets:frame.nets.map(n=>n.wires.length<1024 ? n : {
+        ...n,wires:n.wires.map(w=>[w.layer,w.rect,w.width,w.role,w.ends])
+      })};
+    }
     const payload = JSON.stringify(frame) + "\n";
     if (cache) cache.stats.wireBytes += Buffer.byteLength(payload);
     child.stdin.write(payload);
@@ -504,6 +520,7 @@ async function* drive(jobs,cache,binary) {
       const prev = previous.get(net.net);
       next.set(net.net,{i,key,wires});
       if (prev?.key === key && prev.wires.length === wires.length) {
+        if (prev.wires===wires) return order.push(prev.i);
         const edits = [];
         for (let j=0; j<wires.length && edits.length<=8; j++) {
           if (!sameWire(prev.wires[j],wires[j])) edits.push([j,wires[j]]);
@@ -789,6 +806,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
         native = r;
         if (cache) {
           const hits = r.net_hits ?? 0;
+          if (r.index_hit) cache.stats.diskHit=true;
           cache.stats.endpointChecks += r.endpoint_checks ?? 0;
           cache.stats.localNets += r.graph_stats?.local_nets ?? 0;
           cache.stats.restoredNets += r.graph_stats?.restored_nets ?? 0;

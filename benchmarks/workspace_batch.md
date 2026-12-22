@@ -370,3 +370,44 @@ for local reuse. The cached file path was 11.5% slower in this sample,
 with around 24 ms spent rewriting the plan. These are different
 workflows and this small sample cannot establish tail latency or
 production performance.
+
+### Chromium restart benchmark
+
+Build the release binary and set FLOORPLAN_BROWSER_BIN to a Chromium
+executable. With Playwright available to Node, run from the repository root.
+
+```sh
+set -eu
+export FLOORPLAN_CORE_BIN="$PWD/target/release/floorplan-core"
+export FLOORPLAN_BROWSER_100K=1
+scratch=$(mktemp -d)
+for run in 1 2 3; do
+    export FLOORPLAN_INDEX_FILE="$scratch/$run.idx"
+    EXPECT_INDEX_HIT=no node tests/browser.cjs
+    EXPECT_INDEX_HIT=yes node tests/browser.cjs
+done
+```
+
+Each invocation publishes a disposable demo with 100,000 additional wires.
+Each pair shares one cache file across fresh processes. The first invocation
+requires a miss and the second requires a hit. Both compare seven final
+drag reports with independent full audits and check the original plan bytes.
+
+The bridge normally selects one file per workspace under
+`~/.cache/virtuoso-floorplan`. Set FLOORPLAN_INDEX_FILE to an absolute
+path in a private directory to override it, or an empty string to disable
+persistence. The file includes geometry-derived indexes and findings.
+Treat it as private design data. The checksum detects accidental damage,
+not malicious replacement. Remove the file when retiring the workspace.
+Only the largest net in the first complete frame is persisted, with a
+minimum of 1,024 wires. Any frame byte or workspace.rs change invalidates it.
+Failure to read or write the cache leaves the in-memory audit available.
+
+The initial drag request uses JSON. Follow-up moves use 56 bytes consisting
+of ASCII FPD1, 16 token bytes, a little-endian u32 sequence and four
+little-endian float64 coordinates. JSON remains available to older clients.
+The browser waits for completion of the SVG metal layer. The timings array
+includes Playwright dispatch and two animation frames after the result.
+The separate renderReady array measures pointer delivery to the next
+animation callback after the result reaches the DOM. It excludes display
+scanout and does not replace the end-to-end measurement.

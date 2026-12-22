@@ -155,3 +155,48 @@ def test_endpoint_support_invalidation_and_evidence_order():
         assert len(full["findings"]) == 100
     assert checks == [130,2,1,1,130,130,130,130,9,10]
     assert [r["drops"] for r in rows[::2]] == [129,129,130,130,129,129,129,130,138,138]
+
+
+def test_persistent_graph_replay_and_invalidation(tmp_path):
+    import os
+
+    target = tmp_path / "preview.idx"
+    net = dict(net="A", top=1200, wires=[wire(i) for i in range(1200)],
+               ports=[], boxes=[], vias=[])
+    first = dict(schema="workspace-frame-v1", seq=1, graph_stats=True,
+                 tol=.0001, bounds=[0, 0, 5000, 10], nets=[net], metals=[])
+    patch = dict(first, seq=2, base=1, nets=[],
+                 order=[{"from": 0, "wires": [[1, wire(1, True)]]}])
+
+    def worker(hit):
+        payload = json.dumps(first) + "\n" + json.dumps(patch) + "\n"
+        rows = subprocess.check_output([BIN, "--workspace-worker"], text=True,
+                                       env=dict(os.environ, FLOORPLAN_INDEX_FILE=str(target)),
+                                       input=payload, timeout=10).splitlines()
+        initial, edited = map(json.loads, rows)
+        assert initial["index_hit"] is hit
+        assert initial["graph_stats"]["rebuilt_wires"] == (0 if hit else 1200)
+        assert edited["graph_stats"]["local_nets"] == 1
+        for moved, row in enumerate((initial, edited)):
+            wires = net["wires"].copy()
+            if moved:
+                wires[1] = wire(1, True)
+            full = dict(first, schema="workspace-routing-v1", graph_stats=False,
+                        nets=[dict(net, wires=wires)])
+            expected = json.loads(subprocess.check_output([BIN], text=True,
+                                                         input=json.dumps(full), timeout=10))
+            for key in ("opens", "drops", "plates", "findings"):
+                assert row[key] == expected[key]
+
+    worker(False)
+    worker(True)
+    target.write_bytes(target.read_bytes()[:64])
+    worker(False)
+    worker(True)
+    net["wires"][10] = wire(10, True)
+    worker(False)
+    first["tol"] = patch["tol"] = .002
+    worker(False)
+    first["bounds"][2] += 1
+    worker(False)
+    worker(True)

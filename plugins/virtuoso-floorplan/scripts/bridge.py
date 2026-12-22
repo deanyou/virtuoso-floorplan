@@ -2,6 +2,8 @@
 floorplan, routing, reverse_import, and generate_oa (with optional independent review).
 """
 import argparse
+import hashlib
+import struct
 import json
 import math
 import os
@@ -229,6 +231,28 @@ class Store:
         return self.public(ident)
 
 
+def preview_environment():
+    env = os.environ.copy()
+    if "FLOORPLAN_INDEX_FILE" not in env:
+        try:
+            directory = Path.home() / ".cache" / "virtuoso-floorplan"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            slot = hashlib.sha256(os.fsencode(HERE)).hexdigest()
+            env["FLOORPLAN_INDEX_FILE"] = str(directory / (slot + ".idx"))
+        except (OSError, RuntimeError):
+            pass
+    return env
+
+
+def decode_preview(data, mime):
+    if mime != "application/octet-stream":
+        return json.loads(data)
+    require(len(data) == 56 and data[:4] == b"FPD1", "invalid preview delta")
+    token, base, *coords = struct.unpack_from("<16sI4d", data, 4)
+    require(all(map(math.isfinite, coords)), "nonfinite preview delta")
+    return dict(token=token.hex(), base=base, coords=coords)
+
+
 class WirePreview:
     """One isolated drag per bridge. A new drag supersedes the previous token."""
     def __init__(self):
@@ -287,7 +311,7 @@ class WirePreview:
                     self.index = self.token = None
                     self.proc = subprocess.Popen(
                         ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--edits", "-"],
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=preview_environment())
                 proc = self.proc
                 deadline = threading.Timer(15, proc.kill)
                 deadline.daemon = True
@@ -297,6 +321,7 @@ class WirePreview:
                         initial = json.loads(proc.stdout.readline())
                         self.master = initial["report"]["root"]
                         self.fingerprint = initial["fingerprint"]
+                        self.index_hit = initial.get("indexHit", False)
                     if not warm:
                         expected = None
                         if start:
@@ -324,7 +349,7 @@ class WirePreview:
                 self.timer.start()
                 if warm:
                     return {"ready": True}
-                return dict(reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
+                return dict(indexHit=self.index_hit, reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.close()
                 raise ValueError("preview failed or workspace changed") from exc
@@ -383,7 +408,8 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 require(0 < size <= 8192, "invalid preview length")
-                return self.reply_json(200, self.server.preview.run(json.loads(self.rfile.read(size))))
+                return self.reply_json(200, self.server.preview.run(
+                    decode_preview(self.rfile.read(size), self.headers.get_content_type())))
             except (ValueError, TypeError) as exc:
                 return self.reply_json(400, {"error": str(exc)})
         return self.api(urlsplit(self.path).path, True)
