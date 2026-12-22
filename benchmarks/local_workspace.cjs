@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const assert = require("node:assert/strict");
-const {auditBatch,createAuditCache} = require("../plugins/virtuoso-floorplan/scripts/check_routing.js");
+const {auditBatch,createAuditCache} = require(process.argv[4] || "../plugins/virtuoso-floorplan/scripts/check_routing.js");
 const [source,binary] = process.argv.slice(2);
 const work = fs.mkdtempSync(path.join(os.tmpdir(),"fp-100k-"));
 process.on("exit",()=>fs.rmSync(work,{recursive:true,force:true}));
@@ -20,21 +20,24 @@ const extra = Array.from({length:100000}, (_,i)=>{
 });
 top.wires = top.wires.concat(extra);
 async function measure(cache) {
-  const times = [];
+  const times = [], writes = [], checks = [];
   function* jobs() {
     for (let i=0;i<7;i++) {
       const start = performance.now();
       const seg=extra[Math.max(0,Math.floor((i-1)/2))*4+1];
       seg[3]=seg[5]=i%2 ? 105 : 100;
       fs.writeFileSync(file,"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
+      writes.push(performance.now()-start);
+      const before=cache?.stats.endpointChecks;
       yield [work];
+      if (before!==undefined) checks.push(cache.stats.endpointChecks-before);
       times.push(performance.now()-start);
     }
   }
   const rows = await auditBatch(jobs(),cache);
   assert(rows.every(r=>r.connectivityBackend==="rust" && r.flattenedMetals>=100000));
   const sorted=times.slice(1).sort((a,b)=>a-b);
-  return {rows,cold:times[0],median:(sorted[2]+sorted[3])/2};
+  return {rows,checks,writes,cold:times[0],median:(sorted[2]+sorted[3])/2};
 }
 (async()=>{
   const cache=createAuditCache();
@@ -45,5 +48,11 @@ async function measure(cache) {
   assert.equal(cache.stats.localNets,6);
   const islands=inc.rows.map(r=>r.violations.find(v=>v.net==="LOCAL" && v.type==="open_net").islands);
   assert.deepEqual(islands,[25000,25002,25000,25002,25000,25002,25000]);
-  console.log(JSON.stringify({coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
+  if (inc.checks.length) {
+    assert(inc.checks[0]>=200000);
+    assert(inc.checks.slice(1).every(n=>n>0 && n<=8));
+    assert(cache.stats.reusedWires>=599994);
+  }
+  const digest = require("node:crypto").createHash("sha256").update(JSON.stringify(inc.rows)).digest("hex");
+  console.log(JSON.stringify({digest,endpointChecks:inc.checks,writeMs:inc.writes,coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
 })().catch(err=>{console.error(err);process.exitCode=1;});

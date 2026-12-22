@@ -229,3 +229,63 @@ The original demo repeated batch took 43.89 vs 9.94 ms, and the edited
 batch took 50.57 vs 23.76 ms (full vs cached). Against ea0d89c, all 300
 mixed reports matched. The separate 2,000-metal CLI sample slowed from
 4.84 to 5.20 ms. The 10,000-metal sample was 19.73 vs 20.00 ms.
+
+### Incremental endpoint checks and workspace loading
+
+Cached audits parse the publisher's plain JSON assignment directly. An
+assignment containing additional code or a custom JS module still uses
+Node's module loader. A workspace snapshot keeps per-master revisions,
+compares wire tuples by value, and reuses unchanged tuples and top-level
+wire records. Repeated placements share local data but retain separate
+transform and net-map keys. The full audit still loads the module afresh.
+The fast path also supports GEMINI_ROUTING_PLAN. Snapshot comparisons
+still read files and scan wire lists.
+
+Each cached Rust wire stores a mask of floating endpoints. Recheck a
+changed wire and any peer whose endpoints lie within the old or new
+support rectangle on the matching layer. Include the original 0.12
+top-level and 0.3 child padding, even across disconnected components.
+Changing vias, ports, boxes or the top/child boundary invalidates all
+endpoint masks on that net. Bounds and tolerance remain cache keys.
+More than eight endpoints on a wire bypass the mask. Evidence is emitted
+in original order with the same first-100 cap. The endpointChecks metric
+counts exact endpoint checks, excluding the linear invalidation scan.
+
+To compare revisions, run the current local_workspace.cjs with both the
+binary and optional absolute checker path from each corresponding checkout:
+
+```sh
+node benchmarks/local_workspace.cjs "$work/demo" \
+  "$revision/target/release/floorplan-core" \
+  "$revision/plugins/virtuoso-floorplan/scripts/check_routing.js"
+```
+
+The script deep-compares full and incremental results and prints a digest
+covering all seven reports for cross-revision comparison. Each run uses
+a disposable demo copy with the same 100,000 added wires. Edit times
+include generating and rewriting the entire plan file. Warm timings
+exclude the first request. The six edits move a bridge out and back in
+three different four-wire chains.
+
+#### Comparison against 56f7a5ca05b4
+
+Linux x86_64, Node 24.24.0, Rust 1.100.1 release builds. Run order
+was old, new, new, old, old, new. Entries are medians across three
+processes per revision, with each process reporting the median of its
+six edits. Timings include the file write, about 25 ms per edit.
+
+| Measurement | Prior (ms) | Current (ms) |
+|---|---:|---:|
+| Cold full | 680.44 | 735.05 |
+| Cold incremental | 549.98 | 535.15 |
+| Full edit | 615.85 | 640.33 |
+| Incremental edit | 252.84 | 164.39 |
+
+The three incremental medians were 234.19, 277.33 and 252.84 ms before
+and 164.39, 162.29 and 171.86 ms after. The incremental median fell
+35.0%. The full edit median increased 4.0%. The sample is small and
+the full path runs first. All six report digests matched, including
+finding order. Each updated run reused 600,054 transformed wires in
+partially changed masters across six edits. After the initial 200,020
+endpoint checks each edit needed six exact endpoint checks. This result
+is specific to sparse local edits on a synthetic extension of the demo.

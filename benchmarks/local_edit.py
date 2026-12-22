@@ -23,7 +23,7 @@ def run(size=100_000, edits=8):
     modes = ("full", "cached_input", "patch")
     timing = {mode: [] for mode in modes}
     sizes = {mode: [] for mode in modes}
-    rebuilt = []
+    rebuilt, checks = [], []
     with ExitStack() as stack:
         workers = {mode: stack.enter_context(subprocess.Popen(
             [BIN,"--workspace-worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
@@ -50,9 +50,13 @@ def run(size=100_000, edits=8):
                 sizes[mode].append(len(payload))
                 row = json.loads(line)
                 stats = row.pop("graph_stats")
+                checked = row.pop("endpoint_checks")
+                if step and mode != "full":
+                    assert 0 < checked <= 8, checked
                 assert row["schema"] == "workspace-evidence-v1"
                 if mode == "patch":
                     assert row.pop("seq") == step+1
+                    checks.append(checked)
                     rebuilt.append(stats["rebuilt_wires"])
                 if step and mode != "full":
                     assert stats["local_nets"] == 1
@@ -60,7 +64,7 @@ def run(size=100_000, edits=8):
                 reports[mode] = row
             assert reports["full"] == reports["cached_input"] == reports["patch"]
             assert reports["full"]["findings"][0]["islands"] == size//4 + 2*(step%2)
-    return dict(wires=size, edits=edits, rebuilt=rebuilt,
+    return dict(wires=size, edits=edits, rebuilt=rebuilt, endpoint_checks=checks,
                 modes={m:dict(cold_ms=round(timing[m][0],3),
                               edit_ms=round(median(timing[m][1:]),3),
                               edit_bytes=median(sizes[m][1:])) for m in modes})

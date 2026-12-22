@@ -54,6 +54,7 @@ def test_graph_invalidation_and_atomic_patch():
                 net["wires"][i] = item
             actual = send(frame(seq, [net]))
             stats = actual.pop("graph_stats")
+            actual.pop("endpoint_checks")
             local += stats["local_nets"]
             if seq in (4,5,8):
                 assert stats == dict(local_nets=0, rebuilt_wires=net["top"])
@@ -100,3 +101,53 @@ def test_giant_component_split_falls_back_and_reconnects():
     assert rows[1]["findings"][0]["islands"] == 3
     assert rows[1]["graph_stats"] == dict(rebuilt_wires=100, local_nets=0)
     assert rows[2]["graph_stats"] == dict(rebuilt_wires=1, local_nets=1)
+
+
+def test_endpoint_support_invalidation_and_evidence_order():
+    # The child can support the endpoint without bridging the wire islands.
+    wires = [dict(wire(i), rect=[i*4,0,i*4+1,1], ends=[[i*4+1,0]]) for i in range(130)]
+    peer = dict(wire(0), rect=[1.25,0,2,1], ends=[])
+    wires.append(peer)
+    net = dict(net="N", top=130, wires=wires, vias=[], ports=[], boxes=[])
+    data = dict(schema="workspace-routing-v1", tol=0, nets=[net], metals=[],
+                bounds=[0,0,600,10])
+    frames = []
+
+    def capture():
+        frames.append(json.dumps(dict(data, reuseNets=True, graph_stats=True)))
+        frames.append(json.dumps(data))
+
+    capture()
+    peer["rect"] = [5.25,0,6,1]
+    capture()
+    peer["layer"] = "M2"
+    capture()
+    wires[0]["ends"] = [[0,1]]  # same rectangle, different endpoint
+    capture()
+    net["ports"] = [[0,1]]
+    capture()
+    net["ports"] = []
+    net["boxes"] = [[0,0,1,1]]
+    capture()
+    net["boxes"] = []
+    net["vias"] = [dict(x=0, y=1, layers=["M1"], size=.2)]
+    capture()
+    net["vias"] = []
+    peer["layer"] = "M1"
+    net["top"] = 131  # top-wire support uses 0.12 instead of 0.3
+    capture()
+    wires[0]["ends"] = [[0,1]]*9
+    capture()
+    wires[1]["role"] = "dig"
+    capture()
+    result = subprocess.check_output([BIN,"--workspace-worker"], text=True,
+                                     input="\n".join(frames)+"\n", timeout=10)
+    rows = list(map(json.loads, result.splitlines()))
+    checks = []
+    for actual, full in zip(rows[::2], rows[1::2]):
+        checks.append(actual.pop("endpoint_checks"))
+        actual.pop("graph_stats")
+        assert actual == full
+        assert len(full["findings"]) == 100
+    assert checks == [130,2,1,1,130,130,130,130,9,10]
+    assert [r["drops"] for r in rows[::2]] == [129,129,130,130,129,129,129,130,138,138]

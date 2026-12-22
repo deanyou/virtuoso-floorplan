@@ -80,7 +80,7 @@ function resolveNet(localNet, netMap, prefix) {
 // One workspace per cache. Model or placement changes invalidate every transform.
 // Routing edits invalidate only targets whose flattened dependencies changed.
 function createAuditCache() {
-  return {windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{patchedWires:0,nativeSpacing:0,localNets:0,rebuiltWires:0,sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
+  return {masters:new Map(),revision:0,windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{jsonLoads:0,reusedWires:0,endpointChecks:0,patchedWires:0,nativeSpacing:0,localNets:0,rebuiltWires:0,sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
 }
 
 function remember(map, key, value, limit) {
@@ -102,6 +102,55 @@ function snapshot(dist, files) {
   return h.digest("hex");
 }
 
+// Only the generated single JSON assignment takes this path. Custom
+// JavaScript (including additional statements) still runs through require.
+function readRouting(file, cache) {
+  delete require.cache[require.resolve(file)];
+  delete globalThis.ROUTING_PLAN;
+  delete globalThis.GEMINI_ROUTING_PLAN;
+  if (cache) {
+    const text = fs.readFileSync(file,"utf8").trim();
+    const prefix = /^globalThis\.(ROUTING_PLAN|GEMINI_ROUTING_PLAN)\s*=\s*(?=\{)/.exec(text);
+    if (prefix && !text.includes("__proto__")) {
+      try {
+        const plan = JSON.parse(text.slice(prefix[0].length,text.endsWith(";") ? -1 : undefined));
+        globalThis[prefix[1]] = plan;
+        cache.stats.jsonLoads++;
+        return plan;
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+      }
+    }
+  }
+  require(file);
+  return globalThis.ROUTING_PLAN || globalThis.GEMINI_ROUTING_PLAN || {masters:{}};
+}
+
+// Intern flat routing tuples by position. Cache copies, since callers can
+// mutate the published globals. Each instance still keys its own transform.
+function masterSnapshot(cache,id,rt) {
+  if (!rt) return null;
+  const {wires:segments,...meta} = rt;
+  const wires = segments || [];
+  const key = JSON.stringify(meta);
+  const prior = cache.owner.masters.get(id);
+  let changed = prior?.key !== key || prior.wires.length !== wires.length;
+  const rows = new Array(wires.length);
+  const native = prior?.native && new Array(wires.length);
+  for (let i=0;i<wires.length;i++) {
+    const a=wires[i], b=prior?.wires[i];
+    let equal=b && a.length===b.length;
+    for (let j=0;equal && j<a.length;j++) equal=a[j]===b[j];
+    if (!equal) changed=true;
+    rows[i]=equal ? b : a.slice();
+    if (equal && native) native[i]=prior.native[i];
+  }
+  if (!changed) return prior;
+  const snap={key,wires:rows,native,version:++cache.owner.revision};
+  remember(cache.owner.masters,id,snap,2048);
+  return snap;
+}
+
 function* cachedSteps(args, cache, binary) {
   if (!cache) return yield* workspaceSteps(...args);
   const [work, rules, master] = args;
@@ -112,6 +161,7 @@ function* cachedSteps(args, cache, binary) {
   if (cache.modelKey !== modelKey) {
     cache.modelKey = modelKey;
     cache.loaded = null;
+    cache.masters.clear();
     cache.windows.clear();
     cache.orders.clear();
     cache.pieces.clear();
@@ -151,15 +201,24 @@ function* cachedSteps(args, cache, binary) {
 function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix, outMetals, outVias, cache) {
   const rt = routingPlan?.masters?.[node.master];
   const slot = JSON.stringify([node.master, node.id, prefix]);
-  const key = cache && JSON.stringify([rt, tx, ty, outerO, netMap]);
+  const snap = cache?.snapshots?.get(node.master);
+  const key = cache && JSON.stringify([tx,ty,outerO,netMap,snap ? null : rt]);
   const piece = cache?.pieces.get(slot);
-  if (piece && piece.key === key) {
+  if (piece && piece.key === key && piece.snap === snap) {
     cache.stats.reused++;
     for (const m of piece.metals) outMetals.push(m);
     for (const v of piece.vias) outVias.push(v);
   } else if (rt) {
     const startM = outMetals.length, startV = outVias.length;
-    for (const seg of rt.wires || []) {
+    const segments = snap?.wires || rt.wires || [];
+    const previous = piece?.key === key ? piece : null;
+    for (let i=0; i<segments.length; i++) {
+      const seg=segments[i];
+      if (previous?.snap && previous.snap.wires[i] === seg) {
+        outMetals.push(previous.metals[i]);
+        cache.stats.reusedWires++;
+        continue;
+      }
       const [layer, localNet, x0, y0, x1, y1, width, role = "sig"] = seg;
       const hw = width * 0.5;
       const rx0 = Math.min(x0, x1) - hw;
@@ -190,7 +249,7 @@ function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix
     }
     if (cache) {
       cache.stats.built++;
-      remember(cache.pieces,slot,{key,metals:outMetals.slice(startM),vias:outVias.slice(startV)},2048);
+      remember(cache.pieces,slot,{key,snap,metals:outMetals.slice(startM),vias:outVias.slice(startV)},2048);
     }
   }
   if (node.hard || !node.children.length) return;
@@ -239,7 +298,7 @@ function sameMetal(a,b) {
 }
 
 function sameWire(a,b) {
-  return sameMetal(a,b) && a.ends.length===b.ends.length &&
+  return a===b || sameMetal(a,b) && a.ends.length===b.ends.length &&
     a.ends.every(([x,y],i)=>x===b.ends[i][0] && y===b.ends[i][1]);
 }
 
@@ -376,11 +435,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   if (!fs.existsSync(rtFile)) {
     return { ok: true, routedMasters: 0, checks: {}, violations: [] };
   }
-  delete require.cache[require.resolve(rtFile)];
-  delete globalThis.ROUTING_PLAN;
-  delete globalThis.GEMINI_ROUTING_PLAN;
-  require(rtFile);
-  const routingPlan = globalThis.ROUTING_PLAN || globalThis.GEMINI_ROUTING_PLAN || { masters: {} };
+  const routingPlan = readRouting(rtFile,cache);
   const rules = loadRules(rulesPath, dist);
   const tol = rules.tolerance;
 
@@ -398,10 +453,12 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
       }
     }
     visit(rootNode);
+    cache.snapshots = new Map();
+    for (const id of masters) cache.snapshots.set(id,masterSnapshot(cache,id,routingPlan.masters?.[id]));
     cache.dependencies = JSON.stringify([process.env.FLOORPLAN_CORE_BIN || "",
       cache.binaryVersion, rules, snapshot(dist,["pcell-calibration.json"]),
       Object.keys(routingPlan.masters || {}).length,
-      [...masters].map(id => [id,routingPlan.masters?.[id]])]);
+      [...cache.snapshots].map(([id,snap]) => [id,snap?.version])]);
     if (cache.dependencies === cache.prior?.dependencies) {
       cache.stats.hits++;
       return structuredClone(cache.prior.result);
@@ -483,13 +540,24 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
       if (!netPorts.has(p.net)) netPorts.set(p.net, []);
       netPorts.get(p.net).push([p.x, p.y]);
     }
-    for (const seg of topRt.wires || []) {
+    const topSegments = topRt.wires || [];
+    const topSnap = cache?.snapshots.get(rootNode.master);
+    const topCache = topSnap && (topSnap.native ??= new Array(topSegments.length));
+    for (let i=0; i<topSegments.length; i++) {
+      const seg = topSegments[i];
       const [layer, net, x0, y0, x1, y1, width, role = "sig"] = seg;
       if (!net || net === "IMPORTED") continue;
+      if (!netWires.has(net)) netWires.set(net, []);
+      const stored = topCache?.[i];
+      if (stored) {
+        netWires.get(net).push(stored);
+        continue;
+      }
       const hw = width * 0.5;
       const rect = [Math.min(x0, x1) - hw, Math.min(y0, y1) - hw, Math.max(x0, x1) + hw, Math.max(y0, y1) + hw];
-      if (!netWires.has(net)) netWires.set(net, []);
-      netWires.get(net).push({ layer, x0, y0, x1, y1, width, role, rect });
+      const row = {layer,x0,y0,x1,y1,width,role,rect,ends:[[x0,y0],[x1,y1]]};
+      if (topCache) topCache[i]=row;
+      netWires.get(net).push(row);
     }
     for (const v of topRt.vias || []) {
       const [vtype, net, vx, vy, vszRaw] = v;
@@ -515,7 +583,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
       }
       for (const [net, list] of netWires) {
         if (POWER_NETS.has(net)) continue;
-        const wires = list.map(w => ({...w, ends:[[w.x0,w.y0],[w.x1,w.y1]]}));
+        const wires = list.slice();
         for (const m of childMetals.get(net) || []) wires.push({...m, ends:[]});
         const cuts = [...(netVias.get(net) || [])];
         for (const v of childVias.get(net) || []) {
@@ -538,6 +606,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
         native = r;
         if (cache) {
           const hits = r.net_hits ?? 0;
+          cache.stats.endpointChecks += r.endpoint_checks ?? 0;
           cache.stats.localNets += r.graph_stats?.local_nets ?? 0;
           cache.stats.rebuiltWires += r.graph_stats?.rebuilt_wires ?? 0;
           cache.stats.netHits += hits;

@@ -51,6 +51,33 @@ async function check(bin) {
   assert(cache.stats.resets>=5);
   fs.writeFileSync(file,original);
   assert((await compare())[0].ok);
+  // Exercise the strict assignment parser, custom JS fallback and shared
+  // master invalidation across repeated placements and target audits.
+  const loader = createAuditCache();
+  const probe = JSON.parse(JSON.stringify(global.ROUTING_PLAN));
+  const child = probe.masters["demo/input_pair"];
+  const childWire = ["M4","P",40,40,41,40,.4];
+  child.wires.push(childWire);
+  const probes = [];
+  function* loaderJobs() {
+    for (let i=0; i<5; i++) {
+      if (i===1) childWire[3]=childWire[5]=42;
+      if (i===2) childWire[1]="N";
+      if (i===3) child.wires.pop();
+      const name = i===2 ? "GEMINI_ROUTING_PLAN" : "ROUTING_PLAN";
+      const tail = i===4 ? 'globalThis.ROUTING_PLAN.masters["demo/receiver"].wires.push(["M6","CUSTOM",110,110,112,110,2]);' : "";
+      fs.writeFileSync(file,"globalThis."+name+" = "+JSON.stringify(probe)+";"+tail);
+      for (const args of jobs) {
+        probes.push(auditWorkspace(...args));
+        yield args;
+      }
+    }
+  }
+  assert.deepEqual(await auditBatch(loaderJobs(),loader),probes);
+  assert(loader.stats.jsonLoads>=4 && loader.stats.reusedWires>0);
+  assert(probes.at(-2).counts.floatingDrop>=2);
+  fs.writeFileSync(file,original);
+  auditWorkspace(work);
   if (!bin) return;
   const inc = createAuditCache();
   const fresh = [];

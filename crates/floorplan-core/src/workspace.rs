@@ -285,6 +285,10 @@ struct WireGraph {
     index: WireIndex,
     roots: Vec<usize>,
     cuts: ViaIndex,
+    // One bit per floating endpoint. None forces an exact check. Longer
+    // endpoint lists are legal and always take the uncached path.
+    drop_masks: Vec<Option<u8>>,
+    endpoint_checks: usize,
 }
 
 impl WireGraph {
@@ -306,6 +310,31 @@ impl WireGraph {
             return None;
         }
         let mut graph = old;
+        graph.endpoint_checks = 0;
+        if prev.top != n.top
+            || prev.vias != n.vias
+            || prev.ports != n.ports
+            || prev.boxes != n.boxes
+        {
+            graph.drop_masks = vec![None; n.top];
+        } else {
+            // Endpoint support depends on the old and new peer footprints,
+            // even across components that do not touch electrically.
+            for (i, mask) in graph.drop_masks.iter_mut().enumerate() {
+                let s = &w[i];
+                if (!Rc::ptr_eq(s, &prev.wires[i]) && s != &prev.wires[i])
+                    || changed.iter().any(|&j| {
+                        let pad = if j < n.top { 0.12 } else { 0.3 };
+                        [&prev.wires[j], &w[j]].iter().any(|peer| {
+                            peer.layer == s.layer
+                                && s.ends.iter().any(|&[x, y]| inside(peer.rect, x, y, pad))
+                        })
+                    })
+                {
+                    *mask = None;
+                }
+            }
+        }
         if prev.vias != n.vias {
             graph.cuts = ViaIndex::new(&n.vias);
         }
@@ -401,10 +430,12 @@ fn build_graph(n: &Net, tol: f64) -> WireGraph {
         roots: p,
         index: WireIndex::new(w),
         cuts: ViaIndex::new(&n.vias),
+        drop_masks: vec![None; n.top],
+        endpoint_checks: 0,
     }
 }
 
-fn check_net(n: &Net, tol: f64, bounds: Box4, graph: WireGraph) -> NetResult {
+fn check_net(n: &Net, tol: f64, bounds: Box4, mut graph: WireGraph) -> NetResult {
     let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
     let w = &n.wires;
     let base = w.len();
@@ -446,26 +477,41 @@ fn check_net(n: &Net, tol: f64, bounds: Box4, graph: WireGraph) -> NetResult {
         }
     }
     for (i, s) in w[..n.top].iter().enumerate() {
-        for &[x, y] in &s.ends {
-            let radius = s.width.max(cuts.max_size) * 0.75 + 0.15;
-            if cuts.near(&n.vias, x, y, radius).iter().any(|&j| {
-                let v = &n.vias[j];
-                v.layers.contains(&s.layer)
-                    && (v.x - x).hypot(v.y - y) <= s.width.max(v.size) * 0.75 + 0.15
-            }) || n
-                .ports
-                .iter()
-                .any(|[u, v]| (u - x).hypot(v - y) <= s.width * 0.75 + 0.25)
-                || index.query(w, x, 0.3).iter().any(|&j| {
-                    let t = &w[j];
-                    j != i
-                        && s.layer == t.layer
-                        && inside(t.rect, x, y, if j < n.top { 0.12 } else { 0.3 })
-                })
-                || (!inside(bounds, x, y, 0.) && s.role.contains("dig"))
-                || n.boxes.iter().any(|r| inside(*r, x, y, 0.8))
-            {
-                continue;
+        let cached = graph.drop_masks[i];
+        if cached == Some(0) {
+            continue;
+        }
+        let mut mask = 0u8;
+        for (bit, &[x, y]) in s.ends.iter().enumerate() {
+            if let Some(bits) = cached {
+                if bits & (1 << bit) == 0 {
+                    continue;
+                }
+            } else {
+                graph.endpoint_checks += 1;
+                let radius = s.width.max(cuts.max_size) * 0.75 + 0.15;
+                if cuts.near(&n.vias, x, y, radius).iter().any(|&j| {
+                    let v = &n.vias[j];
+                    v.layers.contains(&s.layer)
+                        && (v.x - x).hypot(v.y - y) <= s.width.max(v.size) * 0.75 + 0.15
+                }) || n
+                    .ports
+                    .iter()
+                    .any(|[u, v]| (u - x).hypot(v - y) <= s.width * 0.75 + 0.25)
+                    || index.query(w, x, 0.3).iter().any(|&j| {
+                        let t = &w[j];
+                        j != i
+                            && s.layer == t.layer
+                            && inside(t.rect, x, y, if j < n.top { 0.12 } else { 0.3 })
+                    })
+                    || (!inside(bounds, x, y, 0.) && s.role.contains("dig"))
+                    || n.boxes.iter().any(|r| inside(*r, x, y, 0.8))
+                {
+                    continue;
+                }
+            }
+            if bit < 8 {
+                mask |= 1 << bit;
             }
             drops += 1;
             if findings.len() < 100 {
@@ -473,6 +519,7 @@ fn check_net(n: &Net, tol: f64, bounds: Box4, graph: WireGraph) -> NetResult {
                     .push(json!({"type":"floating_drop","net":n.net,"layer":s.layer,"x":x,"y":y}))
             }
         }
+        graph.drop_masks[i] = (s.ends.len() <= 8).then_some(mask);
     }
 
     NetResult {
@@ -536,6 +583,7 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
         }
     }
     let mut hits = 0;
+    let mut endpoint_checks = 0usize;
     let (mut local, mut rebuilt) = (0usize, 0usize);
     for n in a.nets {
         let key = (n.net.clone(), a.bounds.map(f64::to_bits), a.tol.to_bits());
@@ -563,6 +611,7 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
                 build_graph(&n, a.tol)
             };
             let row = check_net(&n, a.tol, a.bounds, graph);
+            endpoint_checks += row.graph.endpoint_checks;
             &cache.entries.entry(key).or_insert_with(|| (n, row)).1
         };
         opens += result.opens;
@@ -574,6 +623,7 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
         reply["via_spacing"] = via_spacing(groups, a.tol);
     }
     if a.graph_stats {
+        reply["endpoint_checks"] = json!(endpoint_checks);
         reply["graph_stats"] = json!({"local_nets":local,"rebuilt_wires":rebuilt});
     }
     reply
