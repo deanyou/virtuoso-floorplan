@@ -716,6 +716,11 @@
     };
   }
   async function readPreview(response) {
+    const summary=response.headers.get("X-Floorplan-Preview");
+    if(summary) {
+      response.arrayBuffer().catch(()=>{});
+      return JSON.parse(summary);
+    }
     if(decoder===undefined) {
       const url=URL.createObjectURL(new Blob(["("+previewDecoder.toString()+")()"],
         {type:"text/javascript"}));

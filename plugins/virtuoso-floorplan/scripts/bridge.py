@@ -356,10 +356,16 @@ class WirePreview:
 
 
 class Handler(SimpleHTTPRequestHandler):
-    def reply_json(self, status, data):
+    def reply_json(self, status, data, preview=False):
         payload = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if preview and "report" in data:
+            # Let the UI paint the counts without waiting for all findings.
+            report = data["report"]
+            summary = dict(token=data["token"], seq=data["seq"],
+                           report=dict(ok=report["ok"], counts=report["counts"]))
+            self.send_header("X-Floorplan-Preview", json.dumps(summary, separators=(",", ":")))
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -409,7 +415,7 @@ class Handler(SimpleHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length", "0"))
                 require(0 < size <= 8192, "invalid preview length")
                 return self.reply_json(200, self.server.preview.run(
-                    decode_preview(self.rfile.read(size), self.headers.get_content_type())))
+                    decode_preview(self.rfile.read(size), self.headers.get_content_type())), preview=True)
             except (ValueError, TypeError) as exc:
                 return self.reply_json(400, {"error": str(exc)})
         return self.api(urlsplit(self.path).path, True)

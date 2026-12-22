@@ -229,7 +229,8 @@ function flattenRouting(model, routingPlan, node, tx, ty, outerO, netMap, prefix
       const ry0 = Math.min(y0, y1) - hw;
       const rx1 = Math.max(x0, x1) + hw;
       const ry1 = Math.max(y0, y1) + hw;
-      const rect = transformRect(rx0, ry0, rx1, ry1, tx, ty, outerO);
+      const rect = !outerO && !tx && !ty && width>=0 ? [rx0,ry0,rx1,ry1] :
+        transformRect(rx0, ry0, rx1, ry1, tx, ty, outerO);
       outMetals.push({
         layer,
         net: resolveNet(localNet, netMap, prefix),
@@ -495,20 +496,35 @@ async function* drive(jobs,cache,binary) {
   child.stdin.on("error", stop);
   child.stdout.on("error", stop);
   let previous = new Map(), seq = 0, legacy = false;
-  async function exchange(frame) {
-    // Serde accepts Wire as a field-order tuple. Avoid repeating field names
-    // and redundant endpoint coordinates in the initial large worker frame.
-    if (frame.schema==="workspace-frame-v1" && !frame.base) {
-      frame={...frame,nets:frame.nets.map(n=>n.wires.length<1024 ? n : {
-        ...n,wires:n.wires.map(w=>[w.layer,w.rect,w.width,w.role,w.ends])
-      })};
+  function compactNet(n) {
+    const wires=n.wires;
+    if(wires.length<1024)return n;
+    const {layer,role,width}=wires[0];
+    if(n.top===wires.length && width>0 && wires.every(w=>
+        w.layer===layer && w.role===role && w.width===width && w.ends.length===2)) {
+      return {...n,wires:{layer,role,width,xy:wires.map(w=>[
+        w.ends[0][0],w.ends[0][1],w.ends[1][0],w.ends[1][1]])}};
     }
+    return {...n,wires:wires.map(w=>[w.layer,w.rect,w.width,w.role,w.ends])};
+  }
+  async function exchange(frame) {
+    const original=frame;
+    if(frame.schema==="workspace-frame-v1" && !frame.base)
+      frame={...frame,nets:frame.nets.map(compactNet)};
     const payload = JSON.stringify(frame) + "\n";
     if (cache) cache.stats.wireBytes += Buffer.byteLength(payload);
     child.stdin.write(payload);
     const line = await lines.next();
     if (line.done) throw new Error("worker EOF");
-    return JSON.parse(line.value);
+    const reply=JSON.parse(line.value);
+    if(reply?.resync && frame!==original && frame.nets.some(n=>!Array.isArray(n.wires))) {
+      // A pre-columnar worker requests resync before accepting a full frame.
+      const retry=JSON.stringify(original)+"\n";
+      cache.stats.wireBytes+=Buffer.byteLength(retry);
+      child.stdin.write(retry);
+      return JSON.parse((await lines.next()).value);
+    }
+    return reply;
   }
   async function send(input) {
     if (!cache || legacy) return exchange(input);
@@ -756,8 +772,8 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
         netWires.get(net).push(stored);
         continue;
       }
-      const hw = width * 0.5;
-      const rect = [Math.min(x0, x1) - hw, Math.min(y0, y1) - hw, Math.max(x0, x1) + hw, Math.max(y0, y1) + hw];
+      // Root wires are flattened first in plan order, with identity transform.
+      const rect = metals[i].rect;
       const row = {layer,x0,y0,x1,y1,width,role,rect,ends:[[x0,y0],[x1,y1]]};
       if (topCache) topCache[i]=row;
       netWires.get(net).push(row);

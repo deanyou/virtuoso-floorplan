@@ -69,7 +69,8 @@ async function main() {
         edit={token:buf.toString("hex",4,20),base:buf.readUInt32LE(20),
           coords:[0,1,2,3].map(i=>buf.readDoubleLE(24+i*8))};
       } else edit=request.postDataJSON();
-      if(!edit.warm)frames.push({edit,binary,result:response.json()});
+      if(!edit.warm && response.ok())frames.push({edit,binary,
+        summary:JSON.parse(response.headers()["x-floorplan-preview"]),result:response.json()});
     });
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
     const box = await wire.boundingBox();
@@ -90,7 +91,12 @@ async function main() {
     assert.ok(frames.length>=2);
     assert.ok(frames.at(-1).binary);
     const {edit,result} = frames.at(-1);
+    function checkSummary(request,frame) {
+      const {token,seq,report:{ok,counts}}=frame;
+      assert.deepEqual(request.summary,{token,seq,report:{ok,counts}});
+    }
     const frame = await result;
+    checkSummary(frames.at(-1),frame);
     assert.equal(frame.seq,frames.length);
     const copy = path.join(tmp,"reference");
     fs.cpSync(work,copy,{recursive:true});
@@ -135,6 +141,7 @@ async function main() {
       timings.push(performance.now()-begin);
       const last=frames.at(-1);
       const current=await last.result;
+      checkSummary(last,current);
       assert.ok(current.reused);
       assert.equal(current.seq,1);
       assert.notEqual(previous.token,current.token);

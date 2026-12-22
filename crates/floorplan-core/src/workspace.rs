@@ -23,11 +23,59 @@ struct Via {
 struct Net {
     net: String,
     top: usize,
+    #[serde(deserialize_with = "wire_list")]
     wires: Vec<Rc<Wire>>,
     vias: Vec<Via>,
     ports: Vec<[f64; 2]>,
     boxes: Vec<Box4>,
 }
+// Preserve the original array decoder without buffering a serde_json::Value.
+// Uniform top-level segments carry one shared style and just their endpoints.
+fn wire_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Rc<Wire>>, D::Error> {
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Segments {
+        layer: String,
+        role: String,
+        width: f64,
+        xy: Vec<[f64; 4]>,
+    }
+    struct Wires;
+    impl<'de> Visitor<'de> for Wires {
+        type Value = Vec<Rc<Wire>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("wire array or uniform segments")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(de::value::SeqAccessDeserializer::new(seq))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let s = Segments::deserialize(de::value::MapAccessDeserializer::new(map))?;
+            if !s.width.is_finite() || s.width <= 0.0 {
+                return Err(de::Error::custom("invalid segment width"));
+            }
+            let h = s.width * 0.5;
+            let mut rows = Vec::with_capacity(s.xy.len());
+            for [x, y, u, v] in s.xy {
+                let rect = [x.min(u) - h, y.min(v) - h, x.max(u) + h, y.max(v) + h];
+                if !rect.iter().all(|v| v.is_finite()) {
+                    return Err(de::Error::custom("invalid segment bounds"));
+                }
+                rows.push(Rc::new(Wire {
+                    layer: s.layer.clone(),
+                    role: s.role.clone(),
+                    width: s.width,
+                    rect,
+                    ends: vec![[x, y], [u, v]],
+                }));
+            }
+            Ok(rows)
+        }
+    }
+    d.deserialize_any(Wires)
+}
+
 #[derive(Deserialize)]
 struct Metal {
     layer: String,

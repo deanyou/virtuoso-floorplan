@@ -200,3 +200,37 @@ def test_persistent_graph_replay_and_invalidation(tmp_path):
     first["bounds"][2] += 1
     worker(False)
     worker(True)
+
+
+def test_uniform_segments_match_expanded_and_delta():
+    # Include reversed, vertical and negative coordinates with fractional widths.
+    xy = [[-2.5, 0, -4, 0], [-2.5, 3, -2.5, 0], [1, 0, 1, 0]]
+    style = dict(width=.375, layer="M2", role="sig")
+
+    def expand(coords):
+        x, y, u, v = coords
+        h = style["width"] / 2
+        return dict(style, ends=[[x, y], [u, v]],
+                    rect=[min(x,u)-h, min(y,v)-h, max(x,u)+h, max(y,v)+h])
+
+    def frame(wires):
+        net = dict(net="test", top=len(xy), wires=wires, vias=[], ports=[], boxes=[])
+        return dict(schema="workspace-frame-v1", seq=1, nets=[net],
+                    tol=.001, bounds=[-10,-10,10,10], metals=[])
+
+    def evaluate(*frames):
+        stream = "".join(json.dumps(f)+"\n" for f in frames)
+        rows = subprocess.check_output([BIN, "--workspace-worker"], input=stream,
+                                       text=True, timeout=10)
+        return [json.loads(line) for line in rows.splitlines()]
+
+    compact = frame(dict(style, xy=xy))
+    full = frame(list(map(expand, xy)))
+    edit = expand([1, 0, -2.5, 0])
+    delta = dict(full, seq=2, base=1, nets=[], order=[{"from":0, "wires":[[2,edit]]}])
+    bad = frame(dict(style, xy=xy, width=0))
+    first, second = evaluate(compact, delta)
+    assert first == evaluate(full)[0]
+    full["nets"][0]["wires"][2] = edit
+    assert second == evaluate(dict(full, seq=2))[0]
+    assert evaluate(bad) == [{"resync": True}]
