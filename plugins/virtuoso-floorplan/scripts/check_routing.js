@@ -80,7 +80,7 @@ function resolveNet(localNet, netMap, prefix) {
 // One workspace per cache. Model or placement changes invalidate every transform.
 // Routing edits invalidate only targets whose flattened dependencies changed.
 function createAuditCache() {
-  return {orders:new Map(), pieces:new Map(), reports:new Map(), stats:{netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
+  return {windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
 }
 
 function remember(map, key, value, limit) {
@@ -112,6 +112,7 @@ function* cachedSteps(args, cache, binary) {
   if (cache.modelKey !== modelKey) {
     cache.modelKey = modelKey;
     cache.loaded = null;
+    cache.windows.clear();
     cache.orders.clear();
     cache.pieces.clear();
     cache.reports.clear();
@@ -231,7 +232,7 @@ async function auditBatch(requests, cache = createAuditCache()) {
 
 async function runBatch(requests, cache) {
   const binary = process.env.FLOORPLAN_CORE_BIN;
-  if (!binary) return requests.map(args => cachedSteps(args,cache,binary).next().value);
+  if (!binary) return Array.from(requests,args => cachedSteps(args,cache,binary).next().value);
   const child = require("node:child_process").spawn(binary, ["--workspace-worker"],
     {stdio:["pipe","pipe","ignore"]});
   const reader = require("node:readline").createInterface({input:child.stdout});
@@ -245,6 +246,46 @@ async function runBatch(requests, cache) {
   child.on("error", stop);
   child.stdin.on("error", stop);
   child.stdout.on("error", stop);
+  let previous = new Map(), seq = 0, legacy = false;
+  async function exchange(frame) {
+    const payload = JSON.stringify(frame) + "\n";
+    if (cache) cache.stats.wireBytes += Buffer.byteLength(payload);
+    child.stdin.write(payload);
+    const line = await lines.next();
+    if (line.done) throw new Error("worker EOF");
+    return JSON.parse(line.value);
+  }
+  async function send(input) {
+    if (!cache || legacy) return exchange(input);
+    const next = new Map(), order = [], changed = [];
+    input.nets.forEach((net,i)=>{
+      const key = JSON.stringify(net);
+      next.set(key,i);
+      order.push(previous.get(key) ?? null);
+      if (!previous.has(key)) changed.push(net);
+    });
+    // Only plate checks need the duplicate flattened metal payload.
+    const metals = input.metals.some(m=>m.role==="device_plate") ? input.metals : [];
+    const full = {...input, metals, schema:"workspace-frame-v1", seq:seq+1};
+    let delta = seq>0 && changed.length < order.length;
+    let data = await exchange(delta ? {...full,base:seq,order,nets:changed} : full);
+    if (seq === 0 && data?.error === "invalid workspace request") {
+      // Older workers understand the full request, not the frame protocol.
+      legacy = true;
+      return exchange(input);
+    }
+    if (delta && data?.resync) {
+      cache.stats.resyncs++;
+      delta = false;
+      data = await exchange(full);
+    }
+    if (data?.seq !== full.seq) throw new Error("worker sequence mismatch");
+    previous = next;
+    seq = full.seq;
+    cache.stats.sent += delta ? changed.length : order.length;
+    cache.stats.omitted += delta ? order.length-changed.length : 0;
+    return data;
+  }
   const results = [];
   try {
     for (const args of requests) {
@@ -258,10 +299,7 @@ async function runBatch(requests, cache) {
       if (!failed) {
         const timer = setTimeout(stop, 30000);
         try {
-          child.stdin.write(JSON.stringify(step.value) + "\n");
-          const line = await lines.next();
-          if (line.done) throw new Error("worker EOF");
-          const data = JSON.parse(line.value);
+          const data = await send(step.value);
           if (data?.schema !== "workspace-evidence-v1") throw new Error("worker protocol");
           reply = {...data, available:true};
         } catch {
@@ -434,16 +472,20 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
     if (process.env.FLOORPLAN_CORE_BIN) {
       const bounds = model.localBox(rootNode);
       const nets = [];
+      const childMetals = new Map(), childVias = new Map();
+      for (const [items, groups] of [[metals,childMetals],[vias,childVias]]) {
+        for (const item of items) {
+          if (!netWires.has(item.net) || item.source === rootNode.id) continue;
+          if (!groups.has(item.net)) groups.set(item.net,[]);
+          groups.get(item.net).push(item);
+        }
+      }
       for (const [net, list] of netWires) {
         if (POWER_NETS.has(net)) continue;
         const wires = list.map(w => ({...w, ends:[[w.x0,w.y0],[w.x1,w.y1]]}));
-        for (const m of metals) {
-          if (m.net === net && m.source !== rootNode.id)
-            wires.push({...m, ends:[]});
-        }
+        for (const m of childMetals.get(net) || []) wires.push({...m, ends:[]});
         const cuts = [...(netVias.get(net) || [])];
-        for (const v of vias) {
-          if (v.net !== net || v.source === rootNode.id) continue;
+        for (const v of childVias.get(net) || []) {
           const match = /^VIA(\d+)(\d+)$/i.exec(v.vtype);
           if (match) cuts.push({...v, size:v.size ?? 0.36, layers:["M"+match[1],"M"+match[2]]});
         }
@@ -484,9 +526,32 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   for (const [layer, unsorted] of byLayer.entries()) {
     const minS = rules.minSpacing[layer] ?? 0.20;
     const list = sweepOrder(cache, JSON.stringify([rootNode.master,"layer",layer]), unsorted, a=>a.rect[0]);
+    // A clean row is reusable only if its entire old candidate interval
+    // is unchanged and the first excluded element is still out of range.
+    const slot = JSON.stringify([rootNode.master,layer,minS,tol,!!native]);
+    const old = cache?.owner.windows.get(slot);
+    const rows = [];
+    const dirty = [0];
+    if (cache) {
+      for (const [i,item] of list.entries()) {
+        const key = JSON.stringify(item);
+        rows.push({key});
+        dirty.push(dirty[i] + Number(key !== old?.[i]?.key));
+      }
+      remember(cache.owner.windows,slot,rows,128);
+    }
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
-      for (let j = i + 1; j < list.length; j++) {
+      const end = old?.[i]?.end;
+      if (end <= list.length && dirty[i] === dirty[end] &&
+          (end === list.length || list[end].rect[0]-a.rect[2] >= minS-tol)) {
+        rows[i].end = end;
+        cache.stats.skipped++;
+        continue;
+      }
+      const before = counts.short+counts.spacing+counts.importedInternal;
+      let j = i+1;
+      for (; j < list.length; j++) {
         const b = list[j];
         if (b.rect[0] - a.rect[2] >= minS - tol) break;
         if (a.net === b.net) continue;
@@ -510,6 +575,8 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
           }
         }
       }
+      if (cache && before === counts.short+counts.spacing+counts.importedInternal)
+        rows[i].end = j;
     }
   }
 

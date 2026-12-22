@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::rc::Rc;
 type Box4 = [f64; 4];
 #[derive(Deserialize, PartialEq)]
 struct Wire {
@@ -38,7 +39,7 @@ struct Metal {
 pub struct Audit {
     tol: f64,
     bounds: Box4,
-    nets: Vec<Net>,
+    nets: Vec<Rc<Net>>,
     metals: Vec<Metal>,
 }
 fn inside(r: Box4, x: f64, y: f64, p: f64) -> bool {
@@ -63,13 +64,40 @@ fn join(p: &mut [usize], i: usize, j: usize) {
 }
 #[derive(Default)]
 pub struct NetCache {
-    entries: std::collections::HashMap<(String, [u64; 4], u64), (Net, NetResult)>,
+    entries: std::collections::HashMap<(String, [u64; 4], u64), (Rc<Net>, NetResult)>,
 }
 struct NetResult {
     opens: usize,
     drops: usize,
     findings: Vec<Value>,
 }
+// Sorted interval starts and prefix maximum ends bound point queries.
+// The final predicate retains the original layer and padding semantics.
+struct WireIndex {
+    order: Vec<usize>,
+    end: Vec<f64>,
+}
+impl WireIndex {
+    fn new(w: &[Wire]) -> Self {
+        let mut order: Vec<_> = (0..w.len()).collect();
+        order.sort_unstable_by(|&i, &j| w[i].rect[0].total_cmp(&w[j].rect[0]));
+        let mut max = f64::NEG_INFINITY;
+        let end = order
+            .iter()
+            .map(|&i| {
+                max = max.max(w[i].rect[2]);
+                max
+            })
+            .collect();
+        Self { order, end }
+    }
+    fn query<'a>(&'a self, w: &[Wire], x: f64, pad: f64) -> &'a [usize] {
+        let lo = self.end.partition_point(|&end| end + pad < x);
+        let hi = self.order.partition_point(|&i| w[i].rect[0] - pad <= x);
+        &self.order[lo.min(hi)..hi]
+    }
+}
+
 fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
     let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
     let w = &n.wires;
@@ -95,8 +123,10 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
         }
         active.push(i);
     }
+    let index = WireIndex::new(w);
     for (i, v) in n.vias.iter().enumerate() {
-        for (j, s) in w.iter().enumerate() {
+        for &j in index.query(w, v.x, v.size * 0.5 + tol + 0.05) {
+            let s = &w[j];
             if v.layers.contains(&s.layer) && inside(s.rect, v.x, v.y, v.size * 0.5 + tol + 0.05) {
                 join(&mut p, base + i, j)
             }
@@ -130,7 +160,8 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
                 .ports
                 .iter()
                 .any(|[u, v]| (u - x).hypot(v - y) <= s.width * 0.75 + 0.25)
-                || w.iter().enumerate().any(|(j, t)| {
+                || index.query(w, x, 0.3).iter().any(|&j| {
+                    let t = &w[j];
                     j != i
                         && s.layer == t.layer
                         && inside(t.rect, x, y, if j < n.top { 0.12 } else { 0.3 })
@@ -194,7 +225,10 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
         if cache.entries.len() >= 512 && !cache.entries.contains_key(&key) {
             cache.entries.clear();
         }
-        let result = if let Some((_, result)) = cache.entries.get(&key).filter(|(old, _)| old == &n)
+        let result = if let Some((_, result)) = cache
+            .entries
+            .get(&key)
+            .filter(|(old, _)| Rc::ptr_eq(old, &n) || old == &n)
         {
             hits += 1;
             result
@@ -213,5 +247,88 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
 impl Audit {
     pub fn valid(&self) -> bool {
         self.nets.iter().all(|n| n.top <= n.wires.len())
+    }
+}
+
+// References are indices into exactly the last acknowledged frame.
+// The order array is authoritative, so omitted nets are deleted.
+#[derive(Default)]
+pub struct Frames {
+    previous: Option<(u64, Vec<Rc<Net>>)>,
+}
+impl Frames {
+    pub fn apply(&mut self, mut v: Value, cache: &mut NetCache) -> Option<Value> {
+        let seq = v["seq"].as_u64()?;
+        let base = v.get("base").cloned();
+        let order = v["order"].take();
+        let mut audit: Audit = serde_json::from_value(v).ok()?;
+        if !audit.valid() {
+            return None;
+        }
+        if let Some(base) = base {
+            let (last, previous) = self.previous.as_ref()?;
+            if base.as_u64()? != *last || seq <= *last {
+                return None;
+            }
+            let mut changed = audit.nets.into_iter();
+            let mut seen = HashSet::new();
+            let mut nets = Vec::new();
+            for entry in order.as_array()? {
+                if entry.is_null() {
+                    nets.push(changed.next()?);
+                } else {
+                    let i = usize::try_from(entry.as_u64()?).ok()?;
+                    if !seen.insert(i) {
+                        return None;
+                    }
+                    nets.push(previous.get(i)?.clone());
+                }
+            }
+            if changed.next().is_some() {
+                return None;
+            }
+            audit.nets = nets;
+        }
+        self.previous = Some((seq, audit.nets.clone()));
+        let mut reply = cached(audit, cache);
+        reply["seq"] = json!(seq);
+        Some(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_point_queries_match_linear_scan() {
+        // Mixed sizes, unsorted starts, multiple layers, very long rectangles,
+        // coincident coordinates and exact padding boundaries.
+        let w: Vec<_> = (0..500)
+            .rev()
+            .map(|i| {
+                let x = (i % 87) as f64 * 0.125 - 5.;
+                let y = (i % 11) as f64 * 0.25;
+                Wire {
+                    layer: format!("M{}", i % 3),
+                    rect: [x, y, x + if i % 43 == 0 {100.} else {0.125}, y + 0.5],
+                    width: 0.125,
+                    role: "sig".into(),
+                    ends: vec![],
+                }
+            }).collect();
+        let index = WireIndex::new(&w);
+        for pad in [0., 0.12, 0.3, 0.375] {
+            for i in 0..150 {
+                let x = i as f64 * 0.125 - 6.;
+                let y = (i % 11) as f64 * 0.25;
+                let mut actual: Vec<_> = index.query(&w, x, pad).iter().copied()
+                    .filter(|&j| inside(w[j].rect, x, y, pad)).collect();
+                actual.sort_unstable();
+                let expected: Vec<_> = (0..w.len())
+                    .filter(|&j| inside(w[j].rect, x, y, pad)).collect();
+                assert_eq!(actual, expected, "x={x},y={y},pad={pad}");
+            }
+        }
     }
 }

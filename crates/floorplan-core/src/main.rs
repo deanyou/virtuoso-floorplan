@@ -5,8 +5,20 @@ fn worker() -> io::Result<()> {
     use std::io::{BufRead, Write};
     let mut out = io::stdout().lock();
     let mut cache = workspace::NetCache::default();
+    let mut frames = workspace::Frames::default();
     for line in io::stdin().lock().lines() {
         let request = serde_json::from_str::<serde_json::Value>(&line?);
+        if request
+            .as_ref()
+            .is_ok_and(|v| v["schema"] == "workspace-frame-v1")
+        {
+            let reply = frames
+                .apply(request.unwrap(), &mut cache)
+                .unwrap_or_else(|| serde_json::json!({"resync":true}));
+            writeln!(out, "{}", reply)?;
+            out.flush()?;
+            continue;
+        }
         let reuse = request.as_ref().is_ok_and(|v| v["reuseNets"] == true);
         let result = request
             .ok()

@@ -51,3 +51,64 @@ both reuse paths. The Rust cache expires when the batch worker exits.
 Run python3 benchmarks/net_reuse.py for an isolated synthetic test of
 16 dense nets with 250 coincident segments each, changing one port in
 each of ten frames. This excludes Node and is not a production layout.
+
+### Delta transport and local spatial rechecks
+
+Cached batches start with a full `workspace-frame-v1` message. Subsequent
+frames identify the last acknowledged sequence and contain only changed
+nets plus an authoritative ordering of previous indices and new entries.
+Omitted nets are removed; reordering preserves report ordering. Rust shares
+immutable net objects across frames and invalidates results on net,
+tolerance or bounds changes. A stale/malformed delta causes a full resend;
+a dead worker falls back to JS for the rest of the batch. A new batch
+always starts with a fresh worker. Older full-request workers are supported
+via a full-request fallback on the first unsupported-schema response.
+
+The Node metal sweep skips a previously clean row only if its candidate
+interval is unchanged and the next sorted rectangle remains outside the
+rule window. Dirty and violating rows are rechecked. This is conservative:
+insertion/reordering may invalidate extra rows. Via spacing and native
+plate shorts still run in full. Rust point queries for via-to-wire and
+endpoint-to-wire checks use sorted starts and prefix maximum ends with the
+original exact predicates; dense/long overlapping intervals may still
+degenerate to scanning. Node also groups descendant wires/vias by net once.
+Counters in cache.stats: sent/omitted net records, wireBytes (UTF-8 request
+bytes including retries), resyncs, and skipped clean metal rows.
+
+`python3 benchmarks/net_reuse.py` compares full, cached full and cached
+delta worker streams (six measured rounds after warmup). For an isolated
+index comparison, build the previous revision separately and run
+`python3 benchmarks/wire_index.py /path/to/old/floorplan-core`; the two
+executables must emit identical evidence in each timed sample. These
+synthetic workloads are not production IC designs.
+
+#### Linux results (2026-12-22)
+
+Debian 13 x86_64, Rust 1.100.1, Node 24.24.0, Python 3.12.16.
+Release build with locked dependencies. Results from this run:
+
+| Workload | Reference | Optimized | Ratio |
+|---|---:|---:|---:|
+| 16-net stream: full vs delta | 130.519 ms | 20.509 ms | 6.36x |
+| 16-net stream: cached full vs delta | 69.993 ms | 20.509 ms | 3.41x |
+| 16-net stream: bytes, cached full vs delta | 2,801,410 | 437,567 | 6.40x |
+| Sparse endpoint queries, 250 wires | 3.096 ms | 2.154 ms | 1.44x |
+| Sparse endpoint queries, 2,000 wires | 40.508 ms | 6.373 ms | 6.36x |
+| Sparse endpoint queries, 10,000 wires | 2,394.976 ms | 30.819 ms | 77.71x |
+| Demo, 20 repeats: full batch vs all caches | 56.110 ms | 12.043 ms | 4.66x |
+| Demo, 10 edits + 10 child audits: full vs cached | 50.752 ms | 27.424 ms | 1.85x |
+
+The index comparison uses the previous PR revision's code and includes
+process launch and JSON overhead. The demo results compare modes of the
+new build, not old vs new revisions. Full reports matched in each run.
+
+All four adaptive overlap fixtures matched naive pair counts. The
+4,900-rectangle demo-derived overlap fixture matched 552,204 pairs with
+area delta 4.88e-8; Python naive 9.347 s vs Rust adaptive 3.645 s (2.56x).
+Rust tests: 3 passed; pytest: 29 passed in each mode (environment binary
+unset/set; some tests explicitly invoke Rust in either mode). Includes
+worker restart/resync, dead-worker JS fallback, net deletion/reorder,
+geometry move, local cache invalidation and full-report comparison.
+Local Router preflight/Verify adapter E2E passed. Browser UI test could
+not launch Chromium (missing executable, Playwright download HTTP 403).
+No external VCLI Router, live OA/Virtuoso or Windows execution performed.

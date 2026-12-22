@@ -137,3 +137,54 @@ def test_net_cache_invalidation():
     rows = list(map(json.loads, proc.stdout.splitlines()))
     assert [x["net_hits"] for x in rows] == [0, 1, 0, 0, 0, 0]
     assert [x["drops"] for x in rows] == [1, 1, 0, 0, 0, 1]
+
+
+def test_delta_order_delete_and_resync():
+    def loose(name):
+        wire = dict(layer="M1", rect=[0, 0, 1, 1], width=.2, role="sig", ends=[[0, 0]])
+        return dict(net=name, top=1, wires=[wire], vias=[], ports=[], boxes=[])
+
+    def frame(seq, nets, **kwargs):
+        return dict(schema="workspace-frame-v1", seq=seq, tol=0, bounds=[0, 0, 2, 2],
+                    nets=nets, metals=[], **kwargs)
+
+    a, b, c = map(loose, "ABC")
+    stream = [frame(1, [a,b]), frame(2, [c], base=1, order=[1,None,0]),
+              frame(3, [], base=2, order=[1]), frame(4, [], base=2, order=[0]),
+              frame(4, [], base=3, order=[9]), frame(4, [b]), frame(5, [], base=4, order=[])]
+    result = subprocess.check_output([BIN, "--workspace-worker"], text=True,
+                                     input="".join(json.dumps(v)+"\n" for v in stream))
+    rows = list(map(json.loads, result.splitlines()))
+    assert rows[3:5] == [{"resync": True}]*2
+    for i, nets in [(0,[a,b]), (1,[b,c,a]), (2,[c]), (5,[b]), (6,[])]:
+        full = dict(stream[0], schema="workspace-routing-v1", nets=nets)
+        expected = json.loads(subprocess.check_output([BIN], input=json.dumps(full), text=True))
+        assert rows[i]["seq"] == stream[i]["seq"]
+        for key in ("findings","drops","opens","plates"):
+            assert rows[i][key] == expected[key]
+
+
+def test_delta_cold_worker_recovery_and_context():
+    wire = dict(layer="M1", rect=[0, 0, 1, 1], width=.2, role="dig", ends=[[0, 0]])
+    net = dict(net="N", top=1, wires=[wire], vias=[], ports=[], boxes=[])
+    full = dict(schema="workspace-frame-v1", seq=1, tol=0, bounds=[0, 0, 2, 2],
+                nets=[net], metals=[])
+    delta = dict(full, seq=2, base=1, order=[0], nets=[], bounds=[1, 1, 2, 2])
+    def worker(*frames):
+        result = subprocess.check_output([BIN, "--workspace-worker"], text=True, timeout=5,
+            input="".join(json.dumps(v)+"\n" for v in frames))
+        return list(map(json.loads, result.splitlines()))
+    assert worker(full, delta)[1]["drops"] == 0
+    assert worker(delta) == [{"resync": True}]
+    recovered = dict(full, seq=2, bounds=delta["bounds"])
+    assert worker(delta, recovered)[1]["drops"] == 0
+    # Failed deltas must leave the acknowledged frame intact.
+    invalid = dict(delta, order=[0, 0])
+    missing = dict(delta, order=[None])
+    extra = dict(delta, nets=[net])
+    rows = worker(full, invalid, missing, extra, delta)
+    assert rows[1:4] == [{"resync": True}]*3
+    assert rows[4]["seq"] == 2 and rows[4]["net_hits"] == 0
+    # Geometry/context changes are not hidden by reference reuse.
+    again = dict(delta, base=2, seq=3)
+    assert worker(full, delta, again)[2]["net_hits"] == 1
