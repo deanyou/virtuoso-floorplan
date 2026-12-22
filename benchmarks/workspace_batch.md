@@ -457,3 +457,53 @@ The six independent timed drags select M4 wires 0, 0, 1, 1, 0, 1 following
 an initial drag of wire 0. For this sequence, samples 3, 5 and 6 (one-based)
 switch targets. Pool raw samples across runs before computing nearest-rank
 p95 at sorted position ceil(0.95 * count), using one-based positions.
+
+### Continuous drag tail latency
+
+Use the release binary and browser settings above, then run:
+
+```sh
+export FLOORPLAN_BROWSER_100K=1 EXPECT_PRESENTATION=1 FLOORPLAN_DRAGS=120
+node tests/browser.cjs > latency.json
+FLOORPLAN_PROFILE=1 FLOORPLAN_TRACE_GC=1 node tests/browser.cjs > diagnosis.json
+```
+
+A single page, bridge, Node process and Rust worker handle the entire series.
+The original six target choices repeat with twelve offsets. Each sample includes
+one movement and release. The harness closes the last label and locates the
+next wire outside the timer. It saves all replies and checks them **after**
+the series, running one independent full audit per unique index/coordinate
+pair. Every repeated result must match its corresponding full report. The
+default six-drag mode still covers six different positions.
+
+For nearest-rank p95 and the samples over budget, use the raw JSON:
+
+```sh
+python3 - latency.json diagnosis.json <<'PY'
+import json, math, statistics, sys
+for path in sys.argv[1:]:
+    with open(path) as source:
+        data = json.load(source)
+    values = data["timings"]
+    print(path, len(values), "samples")
+    for key in ("timings", "presentationMs", "dispatchMs", "awaitMs", "paintMs", "serverMs"):
+        samples = sorted(data[key])
+        print(key, "median", statistics.median(samples),
+              "p95", samples[math.ceil(.95 * len(samples)) - 1], "max", samples[-1])
+    for i, elapsed in enumerate(values):
+        if elapsed >= 50:
+            print(i+1, elapsed, data["profiles"][i] if data["profiles"] else {},
+                  "renderer GC", data["rendererGcMs"][i] if data["rendererGcMs"] else None)
+PY
+```
+
+The Playwright timer splits into dispatch through key release, result detection
+and two animation frames. Server work overlaps dispatch, so do not sum it
+with those three times. In diagnostic mode Node records wall time for both
+workspace verification passes, observed GC overlap and Linux main-thread
+run-queue delay from schedstat (null when unavailable). These can overlap
+one another. Chromium trace samples measure renderer main-thread MajorGC
+and MinorGC overlap between first input delivery and the result animation
+callback. They exclude background collection, the Python process and the
+Playwright driver. The optional observers add overhead. Keep diagnostic
+runs separate from performance comparisons.

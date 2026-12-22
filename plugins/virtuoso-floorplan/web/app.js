@@ -719,7 +719,7 @@
   let preview=null, presented=0;
   function clearPreview() {
     if(!preview)return;
-    preview.ghost.remove();
+    preview.overlay.remove();
     preview.status.remove();
     preview=null;
   }
@@ -808,7 +808,7 @@
     // Coalesce visual updates only. Start the audit in the input task.
     if(!p.paint)p.paint=requestAnimationFrame(()=>{
       p.paint=null;
-      if(preview===p)p.ghost.setAttribute("transform","translate("+p.dx+" "+p.dy+")");
+      if(preview===p)p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
     });
     p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
     if(!p.busy)p.status.textContent="只读预览 · 检查中…";
@@ -820,16 +820,25 @@
     const seg=ev.target.wireSegment;
     if(!ev.shiftKey || !seg || current!==root)return;
     ev.stopImmediatePropagation();
-    const ghost=ev.target.cloneNode(false);
-    ghost.style.cssText="pointer-events:none;stroke:white;stroke-dasharray:4 2;fill-opacity:.5";
-    if(!ghost.hasAttribute("fill"))ghost.setAttribute("fill",metalStyle(seg[0]).color);
-    svg.append(ghost);
+    // Wire rectangles already use CSS pixels. Clip the composited ghost
+    // independently so a drag never changes the dense SVG subtree.
+    const overlay=document.createElement("div");
+    overlay.id="wireOverlay";
+    overlay.style.cssText="position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:strict";
+    const ghost=document.createElement("div");
+    ghost.style.cssText="position:absolute;will-change:transform;outline:1px dashed white";
+    for(const [attr,key] of [["x","left"],["y","top"],["width","width"],["height","height"]])
+      ghost.style[key]=ev.target.getAttribute(attr)+"px";
+    ghost.style.backgroundColor=ev.target.getAttribute("fill")||metalStyle(seg[0]).color;
+    ghost.style.opacity=".65";
+    overlay.append(ghost);
+    svg.after(overlay);
     const status=document.createElement("button");
     status.id="wirePreview";
     status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px";
     status.onclick=clearPreview;
     document.body.append(status);
-    preview={pid:ev.pointerId,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,ghost,status,
+    preview={pid:ev.pointerId,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,overlay,ghost,status,
       dx:0,dy:0,session:{master:root.master,index:ev.target.wireIndex,expected:seg}};
     svg.setPointerCapture(ev.pointerId);
     status.textContent="移动导线以预览 · 不保存 ×";

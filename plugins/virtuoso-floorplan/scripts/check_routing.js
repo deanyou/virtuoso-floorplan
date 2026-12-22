@@ -352,9 +352,11 @@ async function* auditEdits(work, edits, {rulesPath, stats={}, isolated=false}={}
   };
   const base = fingerprint();
   function verify() {
+    const started=stats.profile && performance.now();
     verifier?.verify();
     if (binary !== process.env.FLOORPLAN_CORE_BIN || fingerprint() !== base)
       throw new Error("workspace changed; restart auditEdits");
+    if(stats.profile)stats.verifyMs+=performance.now()-started;
   }
   const owner = createAuditCache();
   const session = {owner,stats:owner.stats,pieces:owner.pieces,isolated};
@@ -1087,20 +1089,50 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
 async function streamEdits(work,rulesPath,file,isolated) {
   const input = file==="-" ? process.stdin : fs.createReadStream(file);
   const lines = require("node:readline").createInterface({input,crlfDelay:Infinity});
+  const stats={profile:process.env.FLOORPLAN_PROFILE==="1",verifyMs:0};
+  let observer, start, wait, gc=[];
+  function schedulerWait() {
+    try {
+      return Number(fs.readFileSync("/proc/thread-self/schedstat","utf8").split(" ")[1])/1e6;
+    } catch {return null;}
+  }
+  if(stats.profile) {
+    const {PerformanceObserver}=require("node:perf_hooks");
+    observer=new PerformanceObserver(list=>gc.push(...list.getEntries()));
+    observer.observe({entryTypes:["gc"]});
+  }
   async function* edits() {
-    for await (const line of iterator) if (line.trim()) yield JSON.parse(line);
+    for await (const line of iterator) if (line.trim()) {
+      if(observer) {
+        stats.verifyMs=0;
+        gc=[];
+        wait=schedulerWait();
+        start=performance.now();
+      }
+      yield JSON.parse(line);
+    }
   }
   // Attach the iterator before the cold audit, so piped edits are not lost.
   const iterator = lines[Symbol.asyncIterator]();
   let ok = true;
   try {
-    for await (const frame of auditEdits(work,edits(),{rulesPath,isolated})) {
+    for await (const frame of auditEdits(work,edits(),{rulesPath,isolated,stats})) {
+      if(observer && frame.seq) {
+        const end=performance.now(), after=schedulerWait();
+        // GC events are delivered asynchronously. Keep profiling opt-in.
+        await new Promise(resolve=>setImmediate(resolve));
+        gc.push(...observer.takeRecords());
+        const gcMs=gc.reduce((sum,e)=>sum+Math.max(0,Math.min(end,e.startTime+e.duration)-Math.max(start,e.startTime)),0);
+        frame.profile={nodeMs:end-start,verifyMs:stats.verifyMs,gcMs,
+          runQueueMs:wait===null || after===null ? null : after-wait};
+      }
       if (!process.stdout.write(JSON.stringify(frame)+"\n"))
         await require("node:events").once(process.stdout,"drain");
       ok = frame.report.ok;
     }
     if (!ok) process.exitCode=1;
   } finally {
+    observer?.disconnect();
     lines.close();
     input.destroy();
   }

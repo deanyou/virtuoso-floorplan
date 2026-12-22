@@ -257,11 +257,14 @@ class WirePreview:
     """One isolated drag per bridge. A new drag supersedes the previous token."""
     def __init__(self):
         self.lock = threading.Lock()
-        self.proc = self.timer = None
+        self.proc = None
+        self.clock = threading.Condition()
+        self.deadline = None
 
     def close(self):
-        if self.timer:
-            self.timer.cancel()
+        with self.clock:
+            self.deadline = None
+            self.clock.notify_all()
         if self.proc:
             self.proc.kill()
             self.proc.wait()
@@ -269,9 +272,25 @@ class WirePreview:
             self.proc.stdout.close()
             self.proc = None
 
-    def expire(self, proc, seq):
+    def arm(self, seconds):
+        with self.clock:
+            self.deadline = time.monotonic() + seconds
+            self.clock.notify_all()
+
+    def watchdog(self, proc):
+        # One timer thread per worker. The request lock may be blocked in
+        # readline, so interrupt the child before acquiring that lock.
+        with self.clock:
+            while self.proc is proc and self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    break
+                self.clock.wait(remaining)
+            else:
+                return
         with self.lock:
-            if self.proc is proc and self.version == seq:
+            if self.proc is proc:
                 self.close()
 
     def prewarm(self):
@@ -313,38 +332,34 @@ class WirePreview:
                         ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--preview-edits", "-"],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=preview_environment())
                 proc = self.proc
-                deadline = threading.Timer(15, proc.kill)
-                deadline.daemon = True
-                deadline.start()
-                try:
-                    if cold:
-                        initial = json.loads(proc.stdout.readline())
-                        self.master = initial["report"]["root"]
-                        self.fingerprint = initial["fingerprint"]
-                        self.index_hit = initial.get("indexHit", False)
-                    if not warm:
-                        expected = None
-                        if start:
-                            require(req["master"] == self.master, "wrong master")
-                            # Node applies each preview to the disk baseline.
-                            # Switching targets requires no intermediate undo RPC.
-                            expected = req["expected"]
-                            require(isinstance(expected, list), "invalid selection")
-                            self.index = req["index"]
-                            self.seq = 0
-                            self.token = uuid.uuid4().hex
-                        frame = self.exchange(req["coords"], expected)
-                        self.seq += 1
-                finally:
-                    deadline.cancel()
-                if self.timer:
-                    self.timer.cancel()
-                self.timer = threading.Timer(30, self.expire, (proc, self.version))
-                self.timer.daemon = True
-                self.timer.start()
+                self.arm(15)
+                if cold:
+                    threading.Thread(target=self.watchdog, args=(proc,), daemon=True).start()
+                if cold:
+                    initial = json.loads(proc.stdout.readline())
+                    self.master = initial["report"]["root"]
+                    self.fingerprint = initial["fingerprint"]
+                    self.index_hit = initial.get("indexHit", False)
+                if not warm:
+                    expected = None
+                    if start:
+                        require(req["master"] == self.master, "wrong master")
+                        # Node applies each preview to the disk baseline.
+                        # Switching targets requires no intermediate undo RPC.
+                        expected = req["expected"]
+                        require(isinstance(expected, list), "invalid selection")
+                        self.index = req["index"]
+                        self.seq = 0
+                        self.token = uuid.uuid4().hex
+                    frame = self.exchange(req["coords"], expected)
+                    self.seq += 1
+                self.arm(30)
                 if warm:
                     return {"ready": True}
-                return dict(indexHit=self.index_hit, reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
+                result = dict(indexHit=self.index_hit, reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
+                if "profile" in frame:
+                    result["profile"] = frame["profile"]
+                return result
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self.close()
                 raise ValueError("preview failed or workspace changed") from exc

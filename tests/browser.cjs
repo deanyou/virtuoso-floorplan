@@ -95,6 +95,9 @@ async function main() {
     await page.mouse.up();
     await page.keyboard.up("Shift");
     await ready();
+    const ghost=await page.locator("#wireOverlay > div").boundingBox();
+    assert.ok(Math.abs(ghost.x-box.x-45)<1 && Math.abs(ghost.y-box.y-12)<1);
+    assert.ok(Math.abs(ghost.width-box.width)<1 && Math.abs(ghost.height-box.height)<1);
     assert.ok(frames.length>=2);
     assert.ok(frames.at(-1).binary);
     const {edit,result} = frames.at(-1);
@@ -115,9 +118,18 @@ async function main() {
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
     const timings=[],serverMs=[];
+    const trace=process.env.FLOORPLAN_TRACE_GC==="1"
+      ? await page.context().newCDPSession(page) : null;
+    const events=[];
+    if(trace) {
+      trace.on("Tracing.dataCollected",({value})=>events.push(...value.filter(e=>
+        e.name.startsWith("wire-sample-") || /^(MinorGC|MajorGC)$/.test(e.name))));
+      await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline",
+        transferMode:"ReportEvents"});
+    }
     // Also track in-page pointer delivery to the next rendering opportunity
     // after the audited summary. Keep the existing two-frame E2E timer.
-    await page.evaluate(()=>{
+    await page.evaluate(tracing=>{
       window.dragSamples=[];
       window.auditSamples=[];
       window.presentations=[];
@@ -144,6 +156,7 @@ async function main() {
         if(e.type==="pointerrawupdate")window.rawSamples++;
         start=performance.now();
         eventTime=e.timeStamp;
+        if(tracing)performance.mark("wire-sample-start-"+window.dragSamples.length);
       }
       document.addEventListener("pointerrawupdate",capture,true);
       document.addEventListener("pointermove",capture,true);
@@ -154,12 +167,20 @@ async function main() {
           if(label)inputs.set(label.getAttribute("elementtiming"),eventTime);
           window.auditSamples.push(performance.now()-start);
           start=0;
-          requestAnimationFrame(()=>window.dragSamples.push(performance.now()-t));
+          requestAnimationFrame(()=>{
+            if(tracing)performance.mark("wire-sample-end-"+window.dragSamples.length);
+            window.dragSamples.push(performance.now()-t);
+          });
         }
       }).observe(document.body,{childList:true,subtree:true});
-    });
+    },Boolean(trace));
+    const pattern=large?[0,0,1,1,0,1]:[0,1];
+    const count=Number(process.env.FLOORPLAN_DRAGS || pattern.length);
+    assert.ok(Number.isSafeInteger(count) && count>0 && count<=10000);
+    const samples=[],dispatchMs=[],awaitMs=[],paintMs=[];
     let previous=frame;
-    for(const n of (large?[0,0,1,1,0,1]:[0,1])) {
+    for(let step=0;step<count;step++) {
+      const n=pattern[step%pattern.length];
       await page.locator("#wirePreview").click();
       const b=await page.locator("#svg [data-wire-layer=M4]").nth(n).boundingBox();
       const cx=b.x+b.width/2, cy=b.y+b.height/2;
@@ -167,12 +188,18 @@ async function main() {
       await page.keyboard.down("Shift");
       await page.mouse.down();
       const begin=performance.now();
-      await page.mouse.move(cx+16+timings.length,cy);
+      await page.mouse.move(cx+16+(step%12),cy);
       await page.mouse.up();
       await page.keyboard.up("Shift");
+      const released=performance.now();
       await ready();
+      const observed=performance.now();
       await paint();
-      timings.push(performance.now()-begin);
+      const end=performance.now();
+      timings.push(end-begin);
+      dispatchMs.push(released-begin);
+      awaitMs.push(observed-released);
+      paintMs.push(end-observed);
       const last=frames.at(-1);
       assert.ok(Number.isFinite(last.serverMs));
       serverMs.push(last.serverMs);
@@ -182,12 +209,40 @@ async function main() {
       assert.equal(current.seq,1);
       assert.notEqual(previous.token,current.token);
       previous=current;
+      samples.push({n,last,current});
+    }
+    const rendererGcMs=[];
+    if(trace) {
+      const complete=new Promise(resolve=>trace.once("Tracing.tracingComplete",resolve));
+      await trace.send("Tracing.end");
+      assert.ok(!(await complete).dataLossOccurred);
+      const marks=new Map(events.filter(e=>e.name.startsWith("wire-sample-")).map(e=>[e.name,e]));
+      for(let i=0;i<count;i++) {
+        const a=marks.get("wire-sample-start-"+i), b=marks.get("wire-sample-end-"+i);
+        assert.ok(a && b && b.ts>=a.ts);
+        const gc=events.filter(e=>e.pid===a.pid && e.tid===a.tid &&
+          /^(MinorGC|MajorGC)$/.test(e.name) && e.dur>0);
+        rendererGcMs.push(gc.reduce((total,e)=>total+
+          Math.max(0,Math.min(e.ts+e.dur,b.ts)-Math.max(e.ts,a.ts)),0)/1000);
+      }
+      await trace.detach();
+    }
+    // Do not interleave full audits with the continuous input workload.
+    const oracle=new Map();
+    for(const {n,last,current} of samples) {
+      const key=JSON.stringify([last.edit.index,last.edit.coords]);
+      if(oracle.has(key)) {
+        assert.deepEqual(current.report,oracle.get(key));
+        continue;
+      }
       const baseline=JSON.parse(saved.slice(saved.indexOf("{"),saved.lastIndexOf("}")+1));
       const target=baseline.masters["demo/receiver"].wires[last.edit.index];
       assert.equal(target[1],n?"INN":"INP");
       target.splice(2,4,...last.edit.coords);
       fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(baseline)+";");
-      assert.deepEqual(current.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
+      const full=require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy);
+      assert.deepEqual(current.report,full);
+      oracle.set(key,full);
     }
     assert.equal(fs.readFileSync(file,"utf8"),saved);
     if(large) {
@@ -204,11 +259,15 @@ async function main() {
       assert.equal(renderReady.length,timings.length);
       if(process.env.EXPECT_INDEX_HIT)assert.equal(frame.indexHit,process.env.EXPECT_INDEX_HIT==="yes");
       assert.equal(previous.report.connectivityBackend,"rust");
-      console.log(JSON.stringify({rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      const profiles=samples.map(s=>s.current.profile).filter(Boolean);
+      if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
+      console.log(JSON.stringify({rendererGcMs,profiles,dispatchMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
     }
+    await page.locator("#wirePreview").click();
+    assert.equal(await page.locator("#wireOverlay").count(),0);
     const malformed=await page.request.post(url+"api/wire-preview",{
       data:Buffer.alloc(56),headers:{"X-Floorplan":"1","Content-Type":"application/octet-stream"}});
     assert.equal(malformed.status(),400);
@@ -216,7 +275,6 @@ async function main() {
     assert.equal((await postPreview(edit)).status(),400); // replay
     assert.equal((await postPreview({...frames[0].edit,expected:[]})).status(),400);
     assert.equal((await postPreview({...edit,base:frame.seq})).status(),400); // superseded
-    await page.locator("#wirePreview").click();
     await page.goto("about:blank");
 
     // 1. Open input_pair with multi-finger selection & schematic sync

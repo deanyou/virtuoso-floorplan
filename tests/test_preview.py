@@ -106,3 +106,38 @@ def test_preview_keepalive_and_bad_frame(tmp_path, monkeypatch):
             server.shutdown()
             thread.join()
             server.preview.close()
+
+
+def test_worker_watchdog_rearm_and_expiry():
+    import threading
+    import bridge
+
+    class Child:
+        def __init__(self):
+            self.killed = threading.Event()
+            self.stdin = self.stdout = self
+
+        def kill(self):
+            self.killed.set()
+
+        def wait(self):
+            assert self.killed.is_set()
+
+        def close(self):
+            pass
+
+    owner = bridge.WirePreview()
+    child = owner.proc = Child()
+    owner.arm(30)
+    watcher = threading.Thread(target=owner.watchdog, args=(child,), daemon=True)
+    watcher.start()
+    with owner.lock:
+        owner.arm(0)
+        # A timeout must interrupt a blocked RPC even while its lock is held.
+        assert child.killed.wait(2)
+        replacement = owner.proc = Child()
+    watcher.join(2)
+    assert not watcher.is_alive()
+    assert not replacement.killed.is_set()
+    owner.close()
+    assert replacement.killed.is_set()
