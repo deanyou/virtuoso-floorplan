@@ -116,3 +116,36 @@ headless shell 151.0.7922.34 after the
 Playwright CDN download failed. Set FLOORPLAN_BROWSER_BIN to its executable
 path to reproduce. No external VCLI Router, live OA/Virtuoso or Windows
 execution performed.
+
+### Via connectivity and plate candidate pruning (2026-12-22)
+
+Build the prior PR head 0a4bf9201fe3 and this revision separately with
+`cargo build --release --locked`, then run
+`python3 benchmarks/via_plate.py /path/to/previous/floorplan-core`.
+One warmup and five alternating timed runs include process launch, request
+parsing and evidence emission. The benchmark checks complete parsed evidence
+against the prior binary, including the order of the first 100 findings.
+It also compares 300 deterministic mixed worker reports.
+
+| Synthetic workload | Prior median | Indexed median | Speedup |
+|---|---:|---:|---:|
+| 250 vias | 2.173 ms | 2.029 ms | 1.07x |
+| 2,000 vias | 22.838 ms | 4.611 ms | 4.95x |
+| 10,000 vias | 526.252 ms | 19.738 ms | 26.66x |
+| 250 metals | 2.352 ms | 2.095 ms | 1.12x |
+| 2,000 metals | 19.369 ms | 5.224 ms | 3.71x |
+| 10,000 metals | 807.994 ms | 21.873 ms | 36.94x |
+
+The via fixture uses a sparse vertical array and two top wires. The metal
+fixture has equal numbers of plates and signal rectangles in isolated
+overlapping pairs. Every sample and all 300 mixed reports matched.
+On the demo, full vs cached batches took 50.26 vs 12.32 ms for 20 repeated
+jobs and 48.34 vs 24.77 ms for 10 edits plus 10 child audits. Those compare
+modes of this build and include the other caches.
+
+Via queries use the wider coordinate axis. The larger via owns each pair,
+with original index breaking ties. Endpoint queries use a conservative
+maximum size. Plate candidates use per-layer sorted starts and prefix
+maximum ends, followed by the existing exact overlap and import rules.
+These indexes are rebuilt on net misses or plate audits. Dense windows can
+still require quadratic work. The Node via-spacing rule is unchanged.

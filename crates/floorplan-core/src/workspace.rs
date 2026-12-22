@@ -98,6 +98,90 @@ impl WireIndex {
     }
 }
 
+// Use the wider axis so vertical via arrays prune just like horizontal ones.
+fn wide_axis(points: impl Iterator<Item = [f64; 2]>) -> usize {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    for p in points {
+        for d in 0..2 {
+            lo[d] = lo[d].min(p[d]);
+            hi[d] = hi[d].max(p[d]);
+        }
+    }
+    usize::from(hi[1] - lo[1] > hi[0] - lo[0])
+}
+
+struct ViaIndex {
+    axis: usize,
+    order: Vec<usize>,
+    max_size: f64,
+}
+impl ViaIndex {
+    fn new(vias: &[Via]) -> Self {
+        let axis = wide_axis(vias.iter().map(|v| [v.x, v.y]));
+        let mut order: Vec<_> = (0..vias.len()).collect();
+        order.sort_unstable_by(|&i, &j| {
+            let coord = |v: &Via| [v.x, v.y][axis];
+            coord(&vias[i]).total_cmp(&coord(&vias[j]))
+        });
+        let max_size = vias.iter().fold(0.0_f64, |s, v| s.max(v.size));
+        Self {
+            axis,
+            order,
+            max_size,
+        }
+    }
+
+    fn near(&self, vias: &[Via], x: f64, y: f64, radius: f64) -> &[usize] {
+        let center = [x, y][self.axis];
+        // Compare differences directly, as in the exact Euclidean test.
+        let delta = |i: usize| [vias[i].x, vias[i].y][self.axis] - center;
+        let lo = self.order.partition_point(|&i| delta(i) < -radius);
+        let hi = self.order.partition_point(|&i| delta(i) <= radius);
+        &self.order[lo.min(hi)..hi]
+    }
+}
+
+#[derive(Default)]
+struct MetalLayer {
+    axis: usize,
+    order: Vec<usize>,
+    ends: Vec<f64>,
+}
+
+fn plate_layers(metals: &[Metal]) -> std::collections::HashMap<&str, MetalLayer> {
+    let mut layers = std::collections::HashMap::new();
+    for m in metals.iter().filter(|m| m.role == "device_plate") {
+        layers
+            .entry(m.layer.as_str())
+            .or_insert_with(MetalLayer::default);
+    }
+    if layers.is_empty() {
+        return layers;
+    }
+    for (i, m) in metals.iter().enumerate() {
+        if let Some(layer) = layers.get_mut(m.layer.as_str()) {
+            layer.order.push(i);
+        }
+    }
+    for layer in layers.values_mut() {
+        let d = wide_axis(layer.order.iter().map(|&i| {
+            let r = metals[i].rect;
+            [r[0], r[1]]
+        }));
+        layer.axis = d;
+        layer
+            .order
+            .sort_unstable_by(|&i, &j| metals[i].rect[d].total_cmp(&metals[j].rect[d]));
+        let mut end = f64::NEG_INFINITY;
+        for &i in &layer.order {
+            end = end.max(metals[i].rect[d + 2]);
+            layer.ends.push(end);
+        }
+    }
+    layers
+}
+
 fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
     let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
     let w = &n.wires;
@@ -124,6 +208,7 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
         active.push(i);
     }
     let index = WireIndex::new(w);
+    let cuts = ViaIndex::new(&n.vias);
     for (i, v) in n.vias.iter().enumerate() {
         for &j in index.query(w, v.x, v.size * 0.5 + tol + 0.05) {
             let s = &w[j];
@@ -131,7 +216,13 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
                 join(&mut p, base + i, j)
             }
         }
-        for (j, u) in n.vias[..i].iter().enumerate() {
+        // The larger cut owns the pair. Equal sizes use original index
+        // order. One unusually large cut cannot widen every other query.
+        for &j in cuts.near(&n.vias, v.x, v.y, v.size * 0.5 + 0.15) {
+            let u = &n.vias[j];
+            if u.size > v.size || (u.size == v.size && j >= i) {
+                continue;
+            }
             if v.layers.iter().any(|l| u.layers.contains(l))
                 && (v.x - u.x).hypot(v.y - u.y) <= v.size.max(u.size) * 0.5 + 0.15
             {
@@ -153,7 +244,9 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
     }
     for (i, s) in w[..n.top].iter().enumerate() {
         for &[x, y] in &s.ends {
-            if n.vias.iter().any(|v| {
+            let radius = s.width.max(cuts.max_size) * 0.75 + 0.15;
+            if cuts.near(&n.vias, x, y, radius).iter().any(|&j| {
+                let v = &n.vias[j];
                 v.layers.contains(&s.layer)
                     && (v.x - x).hypot(v.y - y) <= s.width.max(v.size) * 0.75 + 0.15
             }) || n
@@ -193,13 +286,32 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
     let mut plates = 0;
     let mut opens = 0;
     let mut drops = 0;
+    let layers = plate_layers(&a.metals);
+    let mut candidates = Vec::new();
     for (i, m) in a
         .metals
         .iter()
         .enumerate()
         .filter(|(_, m)| m.role == "device_plate")
     {
-        for (j, b) in a.metals.iter().enumerate() {
+        let layer = &layers[m.layer.as_str()];
+        let d = layer.axis;
+        let lo = layer.ends.partition_point(|&end| end <= m.rect[d]);
+        let hi = layer
+            .order
+            .partition_point(|&j| a.metals[j].rect[d] < m.rect[d + 2]);
+        let window = &layer.order[lo.min(hi)..hi];
+        // Keep legacy report order and the exact first 100 findings.
+        let ordered = if findings.len() < 100 {
+            candidates.clear();
+            candidates.extend_from_slice(window);
+            candidates.sort_unstable();
+            candidates.as_slice()
+        } else {
+            window
+        };
+        for &j in ordered {
+            let b = &a.metals[j];
             if (b.role == "device_plate" && j <= i)
                 || m.net == b.net
                 || m.layer != b.layer
@@ -311,22 +423,28 @@ mod tests {
                 let y = (i % 11) as f64 * 0.25;
                 Wire {
                     layer: format!("M{}", i % 3),
-                    rect: [x, y, x + if i % 43 == 0 {100.} else {0.125}, y + 0.5],
+                    rect: [x, y, x + if i % 43 == 0 { 100. } else { 0.125 }, y + 0.5],
                     width: 0.125,
                     role: "sig".into(),
                     ends: vec![],
                 }
-            }).collect();
+            })
+            .collect();
         let index = WireIndex::new(&w);
         for pad in [0., 0.12, 0.3, 0.375] {
             for i in 0..150 {
                 let x = i as f64 * 0.125 - 6.;
                 let y = (i % 11) as f64 * 0.25;
-                let mut actual: Vec<_> = index.query(&w, x, pad).iter().copied()
-                    .filter(|&j| inside(w[j].rect, x, y, pad)).collect();
+                let mut actual: Vec<_> = index
+                    .query(&w, x, pad)
+                    .iter()
+                    .copied()
+                    .filter(|&j| inside(w[j].rect, x, y, pad))
+                    .collect();
                 actual.sort_unstable();
                 let expected: Vec<_> = (0..w.len())
-                    .filter(|&j| inside(w[j].rect, x, y, pad)).collect();
+                    .filter(|&j| inside(w[j].rect, x, y, pad))
+                    .collect();
                 assert_eq!(actual, expected, "x={x},y={y},pad={pad}");
             }
         }
