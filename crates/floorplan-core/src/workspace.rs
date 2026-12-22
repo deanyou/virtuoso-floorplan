@@ -158,10 +158,14 @@ fn join(p: &mut [usize], i: usize, j: usize) {
     let a = root(p, i);
     p[a] = root(p, j)
 }
+type NetRows = std::collections::HashMap<(String, [u64; 4], u64), (Rc<Net>, NetResult)>;
+
 #[derive(Default)]
 pub struct NetCache {
-    entries: std::collections::HashMap<(String, [u64; 4], u64), (Rc<Net>, NetResult)>,
+    entries: NetRows,
+    baseline: NetRows,
 }
+#[derive(Clone)]
 struct NetResult {
     graph: WireGraph,
     opens: usize,
@@ -170,6 +174,7 @@ struct NetResult {
 }
 // Sorted interval starts and prefix maximum ends bound point queries.
 // The final predicate retains the original layer and padding semantics.
+#[derive(Clone)]
 struct WireIndex {
     order: Vec<usize>,
     end: Vec<f64>,
@@ -208,6 +213,7 @@ fn wide_axis(points: impl Iterator<Item = [f64; 2]>) -> usize {
     usize::from(hi[1] - lo[1] > hi[0] - lo[0])
 }
 
+#[derive(Clone)]
 struct ViaIndex {
     axis: usize,
     order: Vec<usize>,
@@ -281,6 +287,7 @@ fn plate_layers(metals: &[Metal]) -> std::collections::HashMap<&str, MetalLayer>
 
 // Persist the wire-only components separately. Via joins are applied to a
 // scratch copy, so moving/removing a via never leaves a stale bridge.
+#[derive(Clone)]
 struct WireGraph {
     index: WireIndex,
     roots: Vec<usize>,
@@ -583,12 +590,23 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
         }
     }
     let mut hits = 0;
+    let mut restored = 0usize;
     let mut endpoint_checks = 0usize;
     let (mut local, mut rebuilt) = (0usize, 0usize);
     for n in a.nets {
         let key = (n.net.clone(), a.bounds.map(f64::to_bits), a.tol.to_bits());
         if cache.entries.len() >= 512 && !cache.entries.contains_key(&key) {
             cache.entries.clear();
+            cache.baseline.clear();
+        }
+        // Keep the first displaced graph for small editable nets. An undo
+        // restores the exact graph, including via joins and endpoint masks.
+        if let Some((saved, _)) = cache.baseline.get(&key) {
+            if saved == &n {
+                restored += 1;
+                let row = cache.baseline.remove(&key).unwrap();
+                cache.entries.insert(key.clone(), row);
+            }
         }
         let result = if let Some((_, result)) = cache
             .entries
@@ -598,6 +616,13 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
             hits += 1;
             result
         } else {
+            if cache.baseline.len() < 16 && !cache.baseline.contains_key(&key) {
+                if let Some((prev, row)) = cache.entries.get(&key) {
+                    if prev.wires.len() + prev.vias.len() + prev.boxes.len() + prev.ports.len() <= 256 {
+                        cache.baseline.insert(key.clone(), (Rc::clone(prev), row.clone()));
+                    }
+                }
+            }
             let patch = cache
                 .entries
                 .remove(&key)
@@ -625,6 +650,9 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
     if a.graph_stats {
         reply["endpoint_checks"] = json!(endpoint_checks);
         reply["graph_stats"] = json!({"local_nets":local,"rebuilt_wires":rebuilt});
+        if restored > 0 {
+            reply["graph_stats"]["restored_nets"] = json!(restored);
+        }
     }
     reply
 }

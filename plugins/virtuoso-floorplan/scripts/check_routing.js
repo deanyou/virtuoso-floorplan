@@ -80,7 +80,7 @@ function resolveNet(localNet, netMap, prefix) {
 // One workspace per cache. Model or placement changes invalidate every transform.
 // Routing edits invalidate only targets whose flattened dependencies changed.
 function createAuditCache() {
-  return {masters:new Map(),revision:0,windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{jsonLoads:0,reusedWires:0,endpointChecks:0,patchedWires:0,nativeSpacing:0,localNets:0,rebuiltWires:0,sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
+  return {masters:new Map(),revision:0,windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{jsonLoads:0,reusedWires:0,endpointChecks:0,patchedWires:0,nativeSpacing:0,localNets:0,restoredNets:0,rebuiltWires:0,sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
 }
 
 function remember(map, key, value, limit) {
@@ -339,12 +339,12 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       report = steps.next(reply).value;
     }
     const c = report.counts;
-    // With a clean non-connectivity prefix, only native connectivity
+    // Width findings depend only on immutable segment widths. Connectivity
     // findings can change on a proven isolated coordinate replacement.
     fast = report.connectivityBackend==="rust" && !report.devicePlates &&
       !step.value.metals.some(m=>m.role==="device_plate") &&
-      !(c.width || c.short || c.spacing || c.viaSpacing || c.importedInternal)
-      ? {input:step.value,report:structuredClone(report)} : null;
+      !(c.short || c.spacing || c.viaSpacing || c.importedInternal)
+      ? {input:step.value,report:structuredClone(report),originals:new Map(),metals:step.value.metals} : null;
     stats.full++;
     return report;
   }
@@ -367,7 +367,14 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
     if (!rect.every(Number.isFinite) || !(width>0)) throw new Error("invalid wire geometry");
     wires[index] = [layer,net,...coords,...seg.slice(6)];
     seq++;
-    if (!fast || (fast.target && fast.target.net!==net)) return yield* full();
+    if (!fast) return yield* full();
+    if (fast.target && fast.target.net!==net) {
+      if (fast.originals.size) return yield* full();
+      fast.target = null;
+    }
+    const original = fast.originals.get(index) || seg;
+    if (coords.every((v,i)=>v===original[i+2])) fast.originals.delete(index);
+    else fast.originals.set(index,original);
     const {input,report} = fast;
     if (!fast.target) {
       const target = input.nets.find(n=>n.net===net);
@@ -376,19 +383,19 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       fast.positions = new Map();
       let j = 0;
       for (let i=0;i<wires.length;i++) if (wires[i][1]===net) fast.positions.set(i,j++);
-      // Other nets cannot move while this index is live. A change of
-      // target net rebuilds the snapshot before any further reuse.
       fast.foreign = new Map();
-      for (const m of input.metals) if (m.net!==net) {
-        if (!fast.foreign.has(m.layer)) fast.foreign.set(m.layer,[]);
-        fast.foreign.get(m.layer).push(m.rect);
-      }
-      for (const group of fast.foreign.values()) {
-        group.sort((a,b)=>a[0]-b[0]);
-        let end = -Infinity;
-        group.ends = group.map(r=>end=Math.max(end,r[2]));
-      }
       input.metals = [];
+    }
+    // Only the moved layer can acquire a new spacing or short violation.
+    if (!fast.foreign.has(layer)) {
+      const rows = [];
+      fast.metals.forEach((m,i)=>{
+        if (m.layer===layer && m.net!==net) rows.push({m,i});
+      });
+      rows.sort((a,b)=>a.m.rect[0]-b.m.rect[0]);
+      let end = -Infinity;
+      rows.ends = rows.map(r=>end=Math.max(end,r.m.rect[2]));
+      fast.foreign.set(layer,rows);
     }
     const min = rules.minSpacing[layer] ?? .20;
     const group = fast.foreign.get(layer) || [];
@@ -398,23 +405,34 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       if (rect[0]-group.ends[mid] > Math.max(0,min-rules.tolerance)) lo=mid+1;
       else hi=mid;
     }
+    const result = structuredClone(report);
+    result.violations.length = Math.min(result.counts.width,100);
+    // Only this wire can introduce a new pair from a clean baseline.
+    // Preserve stable sweep order, including equal starts and hierarchy labels.
+    const baseMetal = fast.metals[index];
+    if (baseMetal?.net!==net || baseMetal.layer!==layer ||
+        (fast.conflict!==undefined && fast.conflict!==index)) return yield* full();
+    const moved = {...baseMetal,rect};
     for (let i=lo; i<group.length; i++) {
-      const other = group[i];
-      if (other[0]-rect[2] > Math.max(0,min-rules.tolerance)) break;
-      const gap = boxGap(rect,other);
-      if (gap < -rules.tolerance || gap+rules.tolerance < min) return yield* full();
+      const {m,i:slot} = group[i];
+      if (m.rect[0]-rect[2] >= min-rules.tolerance) break;
+      if (rect[0]-m.rect[2] >= min-rules.tolerance) continue;
+      const first = rect[0]<m.rect[0] || (rect[0]===m.rect[0] && index<slot);
+      checkMetalPair(first?moved:m,first?m:moved,layer,min,rules.tolerance,true,
+        result.counts,result.violations);
     }
+    const pairs = result.counts.short+result.counts.spacing;
+    fast.conflict = pairs || result.counts.importedInternal ? index : undefined;
     const target = fast.target;
     target.wires = target.wires.slice();
     target.wires[fast.positions.get(index)] = {layer,x0,y0,x1,y1,width,role,rect,ends:[[x0,y0],[x1,y1]]};
     const r = yield input;
     if (!validEvidence(r) || r.plates) return yield* full();
-    const result = structuredClone(report);
     result.counts.openNet = r.opens;
     result.counts.floatingDrop = r.drops;
-    result.totalViolations = r.opens+r.drops;
+    result.totalViolations = result.counts.width+pairs+r.opens+r.drops;
     result.ok = result.totalViolations===0;
-    result.violations = r.findings;
+    result.violations = result.violations.concat(r.findings).slice(0,100);
     stats.local++;
     return result;
   }
@@ -546,6 +564,28 @@ async function* drive(jobs,cache,binary) {
   } finally {
     child.stdin.end();
     stop();
+  }
+}
+
+function checkMetalPair(a,b,layer,minS,tol,native,counts,violations) {
+  const g = boxGap(a.rect, b.rect);
+  if (g < -tol) {
+    const isImportedInternal = a.source === b.source && (a.net.endsWith("/IMPORTED") || b.net.endsWith("/IMPORTED"));
+    if (isImportedInternal) { counts.importedInternal++; return; }
+    if (native && (a.role === "device_plate" || b.role === "device_plate")) return;
+    counts.short++;
+    if (a.role === "device_plate" || b.role === "device_plate") counts.devicePlateShort++;
+    else if (a.source !== b.source) counts.crossHierarchyShort++;
+    if (violations.length < 100) {
+      violations.push({ type: (a.role === "device_plate" || b.role === "device_plate") ? "device_plate_short" : "short", layer, netA: a.net, netB: b.net, srcA: a.source, srcB: b.source, overlap: Math.round(-g * 1000) / 1000 });
+    }
+  } else if (g + tol < minS) {
+    const isImportedInternal = a.source === b.source && (a.net.endsWith("/IMPORTED") || b.net.endsWith("/IMPORTED"));
+    if (isImportedInternal) { counts.importedInternal++; return; }
+    counts.spacing++;
+    if (violations.length < 100) {
+      violations.push({ type: "spacing", layer, netA: a.net, netB: b.net, srcA: a.source, srcB: b.source, gap: Math.round(g * 1000) / 1000, minSpacing: minS });
+    }
   }
 }
 
@@ -751,6 +791,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
           const hits = r.net_hits ?? 0;
           cache.stats.endpointChecks += r.endpoint_checks ?? 0;
           cache.stats.localNets += r.graph_stats?.local_nets ?? 0;
+          cache.stats.restoredNets += r.graph_stats?.restored_nets ?? 0;
           cache.stats.rebuiltWires += r.graph_stats?.rebuilt_wires ?? 0;
           cache.stats.netHits += hits;
           cache.stats.netChecks += nets.length - hits;
@@ -805,25 +846,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
         const b = list[j];
         if (b.rect[0] - a.rect[2] >= minS - tol) break;
         if (a.net === b.net) continue;
-        const g = boxGap(a.rect, b.rect);
-        if (g < -tol) {
-          const isImportedInternal = a.source === b.source && (a.net.endsWith("/IMPORTED") || b.net.endsWith("/IMPORTED"));
-          if (isImportedInternal) { counts.importedInternal++; continue; }
-          if (native && (a.role === "device_plate" || b.role === "device_plate")) continue;
-          counts.short++;
-          if (a.role === "device_plate" || b.role === "device_plate") counts.devicePlateShort++;
-          else if (a.source !== b.source) counts.crossHierarchyShort++;
-          if (violations.length < 100) {
-            violations.push({ type: (a.role === "device_plate" || b.role === "device_plate") ? "device_plate_short" : "short", layer, netA: a.net, netB: b.net, srcA: a.source, srcB: b.source, overlap: Math.round(-g * 1000) / 1000 });
-          }
-        } else if (g + tol < minS) {
-          const isImportedInternal = a.source === b.source && (a.net.endsWith("/IMPORTED") || b.net.endsWith("/IMPORTED"));
-          if (isImportedInternal) { counts.importedInternal++; continue; }
-          counts.spacing++;
-          if (violations.length < 100) {
-            violations.push({ type: "spacing", layer, netA: a.net, netB: b.net, srcA: a.source, srcB: b.source, gap: Math.round(g * 1000) / 1000, minSpacing: minS });
-          }
-        }
+        checkMetalPair(a,b,layer,minS,tol,native,counts,violations);
       }
       if (cache && before === counts.short+counts.spacing+counts.importedInternal)
         rows[i].end = j;

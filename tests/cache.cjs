@@ -134,7 +134,8 @@ async function check(bin) {
   assert.deepEqual(await auditBatch(moves(),serial),reference);
   assert.equal(serial.stats.patchedWires,3);
   assert.equal(serial.stats.nativeSpacing,4);
-  assert(serial.stats.localNets>=3);
+  assert.equal(serial.stats.localNets,2);
+  assert.equal(serial.stats.restoredNets,1);
   top.vias=savedVias;
   wires.splice(-20);
   // A new batch owns a fresh worker; the first changed request must be full.

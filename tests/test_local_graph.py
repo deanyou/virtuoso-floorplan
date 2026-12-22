@@ -100,7 +100,11 @@ def test_giant_component_split_falls_back_and_reconnects():
     assert [r["opens"] for r in rows] == [0,1,0]
     assert rows[1]["findings"][0]["islands"] == 3
     assert rows[1]["graph_stats"] == dict(rebuilt_wires=100, local_nets=0)
-    assert rows[2]["graph_stats"] == dict(rebuilt_wires=1, local_nets=1)
+    # An exact undo now restores the saved index and component labels.
+    assert rows[2]["graph_stats"] == dict(rebuilt_wires=0, local_nets=0, restored_nets=1)
+    assert rows[2]["net_hits"] == 1 and rows[2]["endpoint_checks"] == 0
+    for key in ("opens", "drops", "plates", "findings"):
+        assert rows[2][key] == rows[0][key]
 
 
 def test_endpoint_support_invalidation_and_evidence_order():

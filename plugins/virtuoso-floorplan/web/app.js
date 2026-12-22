@@ -689,6 +689,41 @@
     preview.status.remove();
     preview=null;
   }
+  // Share one decoder across drags. Transfer bytes instead of cloning
+  // potentially large findings arrays onto the UI thread.
+  let decoder;
+  function previewDecoder() {
+    self.onmessage=({data,ports})=>{
+      try {
+        const {token,seq,report}=JSON.parse(new TextDecoder().decode(data));
+        ports[0].postMessage({token,seq,report:{ok:report.ok,counts:report.counts}});
+      } catch {ports[0].postMessage(null);}
+    };
+  }
+  async function readPreview(response) {
+    if(decoder===undefined) {
+      const url=URL.createObjectURL(new Blob(["("+previewDecoder.toString()+")()"],
+        {type:"text/javascript"}));
+      try {
+        decoder=new Worker(url);
+        decoder.onerror=()=>{decoder?.terminate();decoder=null;};
+      } catch {decoder=null;}
+      finally {URL.revokeObjectURL(url);}
+    }
+    if(!decoder)return response.json();
+    const bytes=await response.arrayBuffer();
+    if(!decoder)return JSON.parse(new TextDecoder().decode(bytes));
+    return new Promise((resolve,reject)=>{
+      const {port1,port2}=new MessageChannel();
+      const timer=setTimeout(()=>{port1.close();reject(Error("preview timeout"));},3000);
+      port1.onmessage=({data})=>{
+        clearTimeout(timer);
+        port1.close();
+        if(data)resolve(data);else reject(Error("invalid preview"));
+      };
+      decoder.postMessage(bytes,[bytes,port2]);
+    });
+  }
   async function auditMove(p) {
     if(p.busy)return;
     p.busy=true;
@@ -701,7 +736,7 @@
           body:JSON.stringify({...p.session,coords})
         });
         if(!response.ok)throw Error();
-        const {token,seq,report}=await response.json();
+        const {token,seq,report}=await readPreview(response);
         p.session={token,base:seq};
         if(preview!==p || p.next)continue;
         const counts=Object.entries(report.counts).filter(([,n])=>n).map(([k,n])=>k+" "+n);

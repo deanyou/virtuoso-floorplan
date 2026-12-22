@@ -42,6 +42,25 @@ async function check(binary) {
 async function main() {
   await check("");
   await check(bin);
+  // Width findings stay first across equal-X overlaps, undo, and net switches.
+  const fixture=JSON.parse(base.slice(base.indexOf("{"),-1));
+  fixture.masters["demo/receiver"].wires.push(["M6","NARROW",200,100,203,100,.1]);
+  const save=dir=>fs.writeFileSync(dir+"/dist/routing-plan.js","globalThis.ROUTING_PLAN="+JSON.stringify(fixture)+";");
+  save(work);
+  const stats={};
+  const moves=[[0,120],[0,100],[1,100],[1,120],[0,113],[0,100]]
+    .map(([i,x],base)=>({base,index:offset+i,coords:[x,100,x+4,100]}));
+  for await(const {seq,report} of auditEdits(work,moves,{stats})) {
+    if(seq) {
+      const move=moves[seq-1];
+      fixture.masters["demo/receiver"].wires[move.index].splice(2,4,...move.coords);
+    }
+    save(reference);
+    assert.equal(report.violations[0].type,"min_width");
+    assert.deepEqual(report,auditWorkspace(reference));
+  }
+  assert.equal(stats.local,moves.length);
+  fs.writeFileSync(file,base);
   const good=edits[0];
   for (const bad of [{base:1},{index:-1},{index:9999},{coords:[0,0,0,NaN]},
                      {coords:[0,1]}, {fingerprint:"stale"}, {net:"ignored"}]) {

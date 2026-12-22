@@ -250,6 +250,12 @@ class WirePreview:
             if self.proc is proc and self.version == seq:
                 self.close()
 
+    def prewarm(self):
+        try:
+            self.run({"warm": True})
+        except ValueError:
+            pass  # The first explicit edit can retry after a failed start.
+
     def exchange(self, coords, expected=None):
         edit = dict(base=self.version, fingerprint=self.fingerprint,
                     index=self.index, coords=coords)
@@ -437,12 +443,15 @@ def main():
         port = args.port if args.port is not None else (int(port_file.read_text()) if port_file.exists() else 0)
         with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
             server.database = args.db
+            server.preview = WirePreview()
+            plan = HERE / "dist/routing-plan.js"
+            if plan.is_file() and plan.stat().st_size >= 1_000_000:
+                threading.Thread(target=server.preview.prewarm, daemon=True).start()
             print(f"Virtuoso Floorplan http://127.0.0.1:{server.server_port}/", flush=True)
             port_file.write_text(str(server.server_port))
             if args.open:
                 import webbrowser
                 webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
-            server.preview = WirePreview()
             try:
                 server.serve_forever()
             finally:
