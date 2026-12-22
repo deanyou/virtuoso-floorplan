@@ -85,7 +85,8 @@ synthetic workloads are not production IC designs.
 #### Linux results (2026-12-22)
 
 Debian 13 x86_64, Rust 1.100.1, Node 24.24.0, Python 3.12.16.
-Release build with locked dependencies. Results from this run:
+Release build with locked dependencies (Cargo.lock is tracked for reproducibility).
+Results from this run:
 
 | Workload | Reference | Optimized | Ratio |
 |---|---:|---:|---:|
@@ -109,6 +110,9 @@ Rust tests: 3 passed; pytest: 29 passed in each mode (environment binary
 unset/set; some tests explicitly invoke Rust in either mode). Includes
 worker restart/resync, dead-worker JS fallback, net deletion/reorder,
 geometry move, local cache invalidation and full-report comparison.
-Local Router preflight/Verify adapter E2E passed. Browser UI test could
-not launch Chromium (missing executable, Playwright download HTTP 403).
-No external VCLI Router, live OA/Virtuoso or Windows execution performed.
+Local Router preflight/Verify adapter E2E passed. Browser UI regression
+passed with the binary env unset and set, using Chrome for Testing
+headless shell 151.0.7922.34 after the
+Playwright CDN download failed. Set FLOORPLAN_BROWSER_BIN to its executable
+path to reproduce. No external VCLI Router, live OA/Virtuoso or Windows
+execution performed.

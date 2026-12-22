@@ -21,7 +21,8 @@ async function main() {
     const url = line.match(/http:\/\/127\.0\.0\.1:\d+\//)[0];
     lines.close();
 
-    browser = await chromium.launch({ channel: "chrome", headless: true });
+    browser = await chromium.launch({ ...(process.env.FLOORPLAN_BROWSER_BIN
+      ? { executablePath: process.env.FLOORPLAN_BROWSER_BIN } : { channel: "chrome" }), headless: true });
     const page = await browser.newPage({ viewport: { width: 1520, height: 940 } });
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
