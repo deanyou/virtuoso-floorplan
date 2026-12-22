@@ -80,7 +80,7 @@ function resolveNet(localNet, netMap, prefix) {
 // One workspace per cache. Model or placement changes invalidate every transform.
 // Routing edits invalidate only targets whose flattened dependencies changed.
 function createAuditCache() {
-  return {windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
+  return {windows:new Map(),orders:new Map(), pieces:new Map(), reports:new Map(), stats:{patchedWires:0,nativeSpacing:0,localNets:0,rebuiltWires:0,sent:0,omitted:0,wireBytes:0,resyncs:0,skipped:0,netHits:0,netChecks:0,indexHits:0,hits:0, reused:0, built:0, resets:0}};
 }
 
 function remember(map, key, value, limit) {
@@ -230,6 +230,19 @@ async function auditBatch(requests, cache = createAuditCache()) {
   }
 }
 
+// Compare the fields consumed by Rust Wire and the metal sweep directly.
+// Geometry records are private snapshots, never exposed in audit results.
+function sameMetal(a,b) {
+  return a===b || (!!a && a.layer===b.layer && a.width===b.width && a.role===b.role &&
+    a.net===b.net && a.source===b.source && a.rect[0]===b.rect[0] &&
+    a.rect[1]===b.rect[1] && a.rect[2]===b.rect[2] && a.rect[3]===b.rect[3]);
+}
+
+function sameWire(a,b) {
+  return sameMetal(a,b) && a.ends.length===b.ends.length &&
+    a.ends.every(([x,y],i)=>x===b.ends[i][0] && y===b.ends[i][1]);
+}
+
 async function runBatch(requests, cache) {
   const binary = process.env.FLOORPLAN_CORE_BIN;
   if (!binary) return Array.from(requests,args => cachedSteps(args,cache,binary).next().value);
@@ -258,11 +271,25 @@ async function runBatch(requests, cache) {
   async function send(input) {
     if (!cache || legacy) return exchange(input);
     const next = new Map(), order = [], changed = [];
+    let patched = 0;
     input.nets.forEach((net,i)=>{
-      const key = JSON.stringify(net);
-      next.set(key,i);
-      order.push(previous.get(key) ?? null);
-      if (!previous.has(key)) changed.push(net);
+      const {wires,...context} = net;
+      const key = JSON.stringify(context);
+      const prev = previous.get(net.net);
+      next.set(net.net,{i,key,wires});
+      if (prev?.key === key && prev.wires.length === wires.length) {
+        const edits = [];
+        for (let j=0; j<wires.length && edits.length<=8; j++) {
+          if (!sameWire(prev.wires[j],wires[j])) edits.push([j,wires[j]]);
+        }
+        if (edits.length===0) return order.push(prev.i);
+        if (edits.length<=8 && edits.length<wires.length) {
+          patched += edits.length;
+          return order.push({from:prev.i,wires:edits});
+        }
+      }
+      order.push(null);
+      changed.push(net);
     });
     // Only plate checks need the duplicate flattened metal payload.
     const metals = input.metals.some(m=>m.role==="device_plate") ? input.metals : [];
@@ -282,6 +309,7 @@ async function runBatch(requests, cache) {
     if (data?.seq !== full.seq) throw new Error("worker sequence mismatch");
     previous = next;
     seq = full.seq;
+    if (delta) cache.stats.patchedWires += patched;
     cache.stats.sent += delta ? changed.length : order.length;
     cache.stats.omitted += delta ? order.length-changed.length : 0;
     return data;
@@ -422,6 +450,11 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
     }
   }
 
+  const byVtype = new Map();
+  for (const v of vias) {
+    if (!byVtype.has(v.vtype)) byVtype.set(v.vtype, []);
+    byVtype.get(v.vtype).push(v);
+  }
   const violations = [];
   const counts = { width: 0, short: 0, spacing: 0, viaSpacing: 0, crossHierarchyShort: 0, devicePlateShort: 0, openNet: 0, floatingDrop: 0, importedInternal: 0 };
 
@@ -492,7 +525,11 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
         nets.push({net, top:list.length, wires, vias:cuts,
           ports:netPorts.get(net)||[], boxes:netBoxes.get(net)||[]});
       }
+      const cut_groups = Array.from(byVtype, ([vtype,items])=>({
+        vtype, items, size:rules.viaSize[vtype] ?? 0.24, spacing:rules.viaSpacing[vtype] ?? 0.24
+      }));
       const r = yield ({schema:"workspace-routing-v1", reuseNets:!!cache, tol, metals, nets,
+        cut_groups, graph_stats:!!cache,
         bounds:[bounds.x,bounds.y,bounds.x+bounds.w,bounds.y+bounds.h]});
       if (r.available && r.schema === "workspace-evidence-v1" &&
           [r.plates,r.opens,r.drops].every(x => Number.isSafeInteger(x) && x >= 0) &&
@@ -501,6 +538,8 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
         native = r;
         if (cache) {
           const hits = r.net_hits ?? 0;
+          cache.stats.localNets += r.graph_stats?.local_nets ?? 0;
+          cache.stats.rebuiltWires += r.graph_stats?.rebuilt_wires ?? 0;
           cache.stats.netHits += hits;
           cache.stats.netChecks += nets.length - hits;
         }
@@ -534,9 +573,8 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
     const dirty = [0];
     if (cache) {
       for (const [i,item] of list.entries()) {
-        const key = JSON.stringify(item);
-        rows.push({key});
-        dirty.push(dirty[i] + Number(key !== old?.[i]?.key));
+        rows.push({item});
+        dirty.push(dirty[i] + Number(!sameMetal(old?.[i]?.item,item)));
       }
       remember(cache.owner.windows,slot,rows,128);
     }
@@ -581,15 +619,22 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
   }
 
   // 3. Same-vtype via spacing
-  const byVtype = new Map();
-  for (const v of vias) {
-    if (!byVtype.has(v.vtype)) byVtype.set(v.vtype, []);
-    byVtype.get(v.vtype).push(v);
-  }
-  for (const [vtype, unsorted] of byVtype.entries()) {
+  const spacing = native?.via_spacing;
+  if (spacing && [spacing.count,spacing.imported].every(x=>Number.isSafeInteger(x) && x>=0) &&
+      Array.isArray(spacing.findings) && spacing.findings.length===Math.min(100,spacing.count) &&
+      spacing.findings.every(f=>f?.type==="via_spacing")) {
+    counts.viaSpacing += spacing.count;
+    counts.importedInternal += spacing.imported;
+    violations.push(...spacing.findings.slice(0,100-violations.length));
+    if (cache) cache.stats.nativeSpacing++;
+  } else for (const [vtype, unsorted] of byVtype.entries()) {
     const sz = rules.viaSize[vtype] ?? 0.24;
     const minS = rules.viaSpacing[vtype] ?? 0.24;
     const list = sweepOrder(cache, JSON.stringify([rootNode.master,"vtype",vtype]), unsorted, a=>a.x);
+    const left = [];
+    left[list.length] = Infinity;
+    for (let j=list.length-1; j>=0; j--)
+      left[j] = Math.min(left[j+1],list[j].x-(list[j].size ?? sz)/2);
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
       const sa = a.size ?? sz;
@@ -597,7 +642,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache) {
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j];
         const sb = b.size ?? sz;
-        if (b.x - sb / 2 - (a.x + sa / 2) >= minS - tol) break;
+        if (left[j] - ra[2] >= minS - tol) break;
         const rb = [b.x - sb / 2, b.y - sb / 2, b.x + sb / 2, b.y + sb / 2];
         const g = boxGap(ra, rb);
         if (g + tol < minS) {

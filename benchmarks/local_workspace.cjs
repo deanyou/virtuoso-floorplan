@@ -1,0 +1,49 @@
+"use strict";
+// Use only a disposable demo copy. Measure file writes and Node work too.
+const fs = require("node:fs");
+const path = require("node:path");
+const os = require("node:os");
+const assert = require("node:assert/strict");
+const {auditBatch,createAuditCache} = require("../plugins/virtuoso-floorplan/scripts/check_routing.js");
+const [source,binary] = process.argv.slice(2);
+const work = fs.mkdtempSync(path.join(os.tmpdir(),"fp-100k-"));
+process.on("exit",()=>fs.rmSync(work,{recursive:true,force:true}));
+fs.cpSync(path.join(source,"dist"),path.join(work,"dist"),{recursive:true,dereference:true});
+process.env.FLOORPLAN_CORE_BIN = binary;
+const file = path.join(work,"dist/routing-plan.js");
+require(file);
+const plan = global.ROUTING_PLAN;
+const top = plan.masters["demo/receiver"];
+const extra = Array.from({length:100000}, (_,i)=>{
+  const x=100 + Math.floor(i/4)*20 + (i%4)*2;
+  return ["M3","LOCAL",x,100,x+2,100,.3];
+});
+top.wires = top.wires.concat(extra);
+async function measure(cache) {
+  const times = [];
+  function* jobs() {
+    for (let i=0;i<7;i++) {
+      const start = performance.now();
+      const seg=extra[Math.max(0,Math.floor((i-1)/2))*4+1];
+      seg[3]=seg[5]=i%2 ? 105 : 100;
+      fs.writeFileSync(file,"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
+      yield [work];
+      times.push(performance.now()-start);
+    }
+  }
+  const rows = await auditBatch(jobs(),cache);
+  assert(rows.every(r=>r.connectivityBackend==="rust" && r.flattenedMetals>=100000));
+  const sorted=times.slice(1).sort((a,b)=>a-b);
+  return {rows,cold:times[0],median:(sorted[2]+sorted[3])/2};
+}
+(async()=>{
+  const cache=createAuditCache();
+  const full=await measure(null);
+  const inc=await measure(cache);
+  assert.deepEqual(inc.rows,full.rows);
+  assert.equal(cache.stats.patchedWires,6);
+  assert.equal(cache.stats.localNets,6);
+  const islands=inc.rows.map(r=>r.violations.find(v=>v.net==="LOCAL" && v.type==="open_net").islands);
+  assert.deepEqual(islands,[25000,25002,25000,25002,25000,25002,25000]);
+  console.log(JSON.stringify({coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
+})().catch(err=>{console.error(err);process.exitCode=1;});

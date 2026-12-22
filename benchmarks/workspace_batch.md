@@ -149,3 +149,83 @@ maximum size. Plate candidates use per-layer sorted starts and prefix
 maximum ends, followed by the existing exact overlap and import rules.
 These indexes are rebuilt on net misses or plate audits. Dense windows can
 still require quadratic work. The Node via-spacing rule is unchanged.
+
+### Local wire edits and native via spacing
+
+The Rust worker retains sorted wire intervals, via centers and compressed
+wire components in each cached net. These live for the worker lifetime,
+within the existing 512-entry cache. A new process starts cold. No graph
+files are written to disk.
+
+For up to eight replacements with stable wire count, Node can send
+`{"from":0,"wires":[[3,wire]]}` in a frame order slot. This replaces wire
+3 of previous net 0 while sharing the other wire records. Context changes
+send the complete net. Invalid indices, duplicate edits or stale bases
+request resync without modifying the acknowledged frame. Workers predating
+wire patches can request a full resend.
+
+A move can disconnect an old neighbour as well as connect to a new one.
+Reset every touched old wire component, repair the sorted interval order
+when X changes, and reconnect those wires against the entire net index.
+Rebuild the net on wire-count changes, more than eight geometry changes,
+or if over half its wires belong to affected components. Bounds and
+tolerance remain cache keys. Via joins run against a scratch copy of
+wire components, so removed vias cannot leave stale connectivity.
+Endpoints and counts are recomputed on changed nets. Local graph work
+still includes linear scans and copying, and dense windows may be quadratic.
+
+Node sends flattened via groups with effective spacing and size rules.
+Rust searches actual cut edges on the wider axis, preserving type and
+stable center order, imported-internal counts and the first 100 findings.
+Node retains a fallback for older binaries and JS-only audits. Both paths
+now catch a large cut beyond a smaller intervening cut. Via spacing and
+plate checks still run per audit. Inspect patchedWires, localNets,
+rebuiltWires and nativeSpacing in cache.stats. rebuiltWires measures
+wire connectivity only, not endpoint scans or total geometry visited.
+
+#### Reproduction
+
+Build with `cargo build --release --locked`. Run
+`python3 benchmarks/local_edit.py` for three independent workers
+with 100,000 synthetic wires in one net. The initial layout has 25,000
+separate four-wire chains. Eight edits alternate moving a bridge out
+and back. Timings include stdin/stdout, decoding and checks, excluding
+Python serialization and process launch. Each result must match the full
+report apart from protocol sequence and graph counters.
+
+For the Node workflow, publish a demo and use a disposable copy:
+
+```sh
+work=$(mktemp -d)
+python3 plugins/virtuoso-floorplan/scripts/floorplan.py demo --work "$work/demo"
+node benchmarks/local_workspace.cjs "$work/demo" "$PWD/target/release/floorplan-core"
+```
+
+This adds 100,000 synthetic wires to the demo, checks complete reports and
+island counts over a cold request and six edits per mode. It includes plan
+file writes, Node loading, flattening, geometry checks and worker round trips.
+It runs full mode first. Cold measurements are single observations.
+
+#### Linux measurements for this change
+
+| Mode | Cold request (ms) | Median edit (ms) | Median edit bytes |
+|---|---:|---:|---:|
+| Worker, full | 112.11 | 92.32 | 9,822,403 |
+| Worker, cached graph with full net transfer | 161.10 | 92.18 | 9,822,420 |
+| Worker, cached graph with patch | 178.25 | 29.74 | 247 |
+| Node demo plus 100k wires, full | 1200.95 | 593.07 | — |
+| Node demo plus 100k wires, incremental | 594.22 | 277.04 | — |
+
+All eight worker and six Node edits matched the corresponding full
+reports. The worker rebuilt four wire vertices when splitting a chain
+and one when reconnecting it. Worker edits improved 3.10x with patches,
+while full net transfer left almost no benefit from graph reuse. The
+end-to-end Node median improved 2.14x. Cold worker initialization was
+slower with caching. On one large connected component the conservative
+rebuild threshold may prevent local reuse. These workloads do not
+establish production layout performance.
+
+The original demo repeated batch took 43.89 vs 9.94 ms, and the edited
+batch took 50.57 vs 23.76 ms (full vs cached). Against ea0d89c, all 300
+mixed reports matched. The separate 2,000-metal CLI sample slowed from
+4.84 to 5.20 ms. The 10,000-metal sample was 19.73 vs 20.00 ms.

@@ -76,6 +76,40 @@ async function check(bin) {
   assert(inc.stats.indexHits>0 && inc.stats.netHits>0);
   assert(inc.stats.netChecks>=4);
   assert(inc.stats.omitted>0 && inc.stats.skipped>0 && inc.stats.wireBytes>0);
+  // Exercise actual Node wire patches and mixed-size via rules. The last
+  // large via extends past a smaller intervening via in center order.
+  const serial = createAuditCache(), reference = [];
+  const top = current.masters["demo/receiver"];
+  for (let i=0;i<20;i++) wires.push(["M6","PATCH",200+i*5,200,201+i*5,200,2]);
+  const savedVias = top.vias;
+  function* moves() {
+    for (const x of [295,200,240,295]) {
+      wires.at(-1)[2]=x;
+      wires.at(-1)[4]=x+1;
+      top.vias = [["VIA12","A",200,200,.2],["VIA12","B",201,200,.2],
+        ["VIA12","C",202,200,4],["VIA12","D",210,210],["VIA12","E",210.3,210.1],
+        ["VIA23","F",200,200,.2],["VIA12","X/IMPORTED",210,210,.2]];
+      fs.writeFileSync(file,"globalThis.ROUTING_PLAN="+JSON.stringify(current)+";");
+      const full=auditWorkspace(work);
+      process.env.FLOORPLAN_CORE_BIN="";
+      const js=auditWorkspace(work);
+      process.env.FLOORPLAN_CORE_BIN=bin;
+      const spacing = row=>row.violations.filter(v=>v.type==="via_spacing");
+      assert.equal(full.connectivityBackend,"rust");
+      assert.deepEqual(spacing(full),spacing(js));
+      assert.equal(full.counts.viaSpacing,3);
+      assert.equal(full.counts.importedInternal,js.counts.importedInternal);
+      assert(spacing(full).some(v=>v.netA==="A" && v.netB==="C"));
+      reference.push(full);
+      yield [work];
+    }
+  }
+  assert.deepEqual(await auditBatch(moves(),serial),reference);
+  assert.equal(serial.stats.patchedWires,3);
+  assert.equal(serial.stats.nativeSpacing,4);
+  assert(serial.stats.localNets>=3);
+  top.vias=savedVias;
+  wires.splice(-20);
   // A new batch owns a fresh worker; the first changed request must be full.
   const oldSent=inc.stats.sent;
   wires.push(["M6","RESTART",120,120,124,120,2]);

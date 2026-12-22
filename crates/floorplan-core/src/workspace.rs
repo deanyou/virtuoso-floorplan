@@ -11,18 +11,18 @@ struct Wire {
     role: String,
     ends: Vec<[f64; 2]>,
 }
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Clone)]
 struct Via {
     x: f64,
     y: f64,
     size: f64,
     layers: Vec<String>,
 }
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Clone)]
 struct Net {
     net: String,
     top: usize,
-    wires: Vec<Wire>,
+    wires: Vec<Rc<Wire>>,
     vias: Vec<Via>,
     ports: Vec<[f64; 2]>,
     boxes: Vec<Box4>,
@@ -37,11 +37,107 @@ struct Metal {
 }
 #[derive(Deserialize)]
 pub struct Audit {
+    pub schema: String,
+    #[serde(default, rename = "reuseNets")]
+    pub reuse_nets: bool,
+    seq: Option<u64>,
+    base: Option<u64>,
+    order: Option<Vec<Value>>,
     tol: f64,
     bounds: Box4,
     nets: Vec<Rc<Net>>,
     metals: Vec<Metal>,
+    #[serde(default)]
+    graph_stats: bool,
+    cut_groups: Option<Vec<CutGroup>>,
 }
+#[derive(Deserialize)]
+struct CutGroup {
+    vtype: String,
+    spacing: f64,
+    size: f64,
+    items: Vec<Cut>,
+}
+
+#[derive(Deserialize)]
+struct Cut {
+    x: f64,
+    y: f64,
+    size: Option<f64>,
+    net: String,
+    source: String,
+}
+
+fn via_spacing(groups: &[CutGroup], tol: f64) -> Value {
+    let (mut count, mut imported, mut findings) = (0usize, 0usize, Vec::new());
+    for group in groups {
+        let mut cuts: Vec<_> = group
+            .items
+            .iter()
+            .map(|v| {
+                let h = v.size.unwrap_or(group.size) / 2.;
+                (v, [v.x - h, v.y - h, v.x + h, v.y + h])
+            })
+            .collect();
+        // Keep the JS group/center order for evidence. Index actual edges
+        // separately, since a later, larger cut can extend past a small one.
+        cuts.sort_by(|a, b| a.0.x.partial_cmp(&b.0.x).unwrap());
+        let d = wide_axis(cuts.iter().map(|(v, _)| [v.x, v.y]));
+        let mut order: Vec<_> = (0..cuts.len()).collect();
+        order.sort_unstable_by(|&i, &j| cuts[i].1[d].total_cmp(&cuts[j].1[d]));
+        let mut end = f64::NEG_INFINITY;
+        let ends: Vec<_> = order
+            .iter()
+            .map(|&j| {
+                end = end.max(cuts[j].1[d + 2]);
+                end
+            })
+            .collect();
+        let mut candidates = Vec::new();
+        let limit = (group.spacing - tol).max(0.);
+        for (i, &(a, ra)) in cuts.iter().enumerate() {
+            let lo = ends.partition_point(|&end| ra[d] - end > limit);
+            let hi = order.partition_point(|&j| cuts[j].1[d] - ra[d + 2] <= limit);
+            candidates.clear();
+            candidates.extend(order[lo.min(hi)..hi].iter().copied().filter(|&j| j > i));
+            if findings.len() < 100 {
+                candidates.sort_unstable();
+            }
+            for &j in &candidates {
+                let (b, rb) = cuts[j];
+                let (dx, dy) = gap(ra, rb);
+                let g = if dx <= 0. && dy <= 0. {
+                    -(ra[2].min(rb[2]) - ra[0].max(rb[0])).min(ra[3].min(rb[3]) - ra[1].max(rb[1]))
+                } else {
+                    let x = dx.max(0.);
+                    let y = dy.max(0.);
+                    let max = x.max(y);
+                    let ratio = x.min(y) / max;
+                    max * (1. + ratio * ratio).sqrt()
+                };
+                if g + tol >= group.spacing {
+                    continue;
+                }
+                if a.source == b.source
+                    && (a.net.ends_with("/IMPORTED") || b.net.ends_with("/IMPORTED"))
+                {
+                    imported += 1;
+                    continue;
+                }
+                count += 1;
+                if findings.len() < 100 {
+                    let scaled = g * 1000.;
+                    let rounded = scaled.floor() + f64::from(scaled - scaled.floor() >= 0.5);
+                    findings.push(json!({"type":"via_spacing","vtype":group.vtype,
+                        "netA":a.net,"netB":b.net,"srcA":a.source,"srcB":b.source,
+                        "gap":rounded/1000.,"minSpacing":group.spacing}));
+                }
+            }
+        }
+    }
+    json!({"count":count,"imported":imported,"findings":findings})
+}
+
 fn inside(r: Box4, x: f64, y: f64, p: f64) -> bool {
     x >= r[0] - p && y >= r[1] - p && x <= r[2] + p && y <= r[3] + p
 }
@@ -67,6 +163,7 @@ pub struct NetCache {
     entries: std::collections::HashMap<(String, [u64; 4], u64), (Rc<Net>, NetResult)>,
 }
 struct NetResult {
+    graph: WireGraph,
     opens: usize,
     drops: usize,
     findings: Vec<Value>,
@@ -78,7 +175,7 @@ struct WireIndex {
     end: Vec<f64>,
 }
 impl WireIndex {
-    fn new(w: &[Wire]) -> Self {
+    fn new(w: &[Rc<Wire>]) -> Self {
         let mut order: Vec<_> = (0..w.len()).collect();
         order.sort_unstable_by(|&i, &j| w[i].rect[0].total_cmp(&w[j].rect[0]));
         let mut max = f64::NEG_INFINITY;
@@ -91,7 +188,7 @@ impl WireIndex {
             .collect();
         Self { order, end }
     }
-    fn query<'a>(&'a self, w: &[Wire], x: f64, pad: f64) -> &'a [usize] {
+    fn query<'a>(&'a self, w: &[Rc<Wire>], x: f64, pad: f64) -> &'a [usize] {
         let lo = self.end.partition_point(|&end| end + pad < x);
         let hi = self.order.partition_point(|&i| w[i].rect[0] - pad <= x);
         &self.order[lo.min(hi)..hi]
@@ -182,11 +279,101 @@ fn plate_layers(metals: &[Metal]) -> std::collections::HashMap<&str, MetalLayer>
     layers
 }
 
-fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
-    let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
+// Persist the wire-only components separately. Via joins are applied to a
+// scratch copy, so moving/removing a via never leaves a stale bridge.
+struct WireGraph {
+    index: WireIndex,
+    roots: Vec<usize>,
+    cuts: ViaIndex,
+}
+
+impl WireGraph {
+    fn update(old: WireGraph, prev: &Net, n: &Net, limit: f64) -> Option<(Self, usize)> {
+        let w = &n.wires;
+        if w.len() != prev.wires.len() {
+            return None;
+        }
+        let changed: Vec<_> = w
+            .iter()
+            .zip(&prev.wires)
+            .enumerate()
+            .filter_map(|(i, (a, b))| {
+                (!Rc::ptr_eq(a, b) && (a.layer != b.layer || a.rect != b.rect)).then_some(i)
+            })
+            .take(9)
+            .collect();
+        if changed.len() > 8 {
+            return None;
+        }
+        let mut graph = old;
+        if prev.vias != n.vias {
+            graph.cuts = ViaIndex::new(&n.vias);
+        }
+        if changed.is_empty() {
+            return Some((graph, 0));
+        }
+        // Deleting a bridge may split its entire former component. Keep
+        // all other components intact, including new neighbours we join.
+        let mut dirty = vec![false; w.len()];
+        for &i in &changed {
+            dirty[graph.roots[i]] = true;
+        }
+        let affected: Vec<_> = graph
+            .roots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| dirty[r].then_some(i))
+            .collect();
+        if affected.len() > w.len() / 2 {
+            return None;
+        }
+        let index = &mut graph.index;
+        if changed.iter().any(|&i| {
+            w[i].rect[0] != prev.wires[i].rect[0] || w[i].rect[2] != prev.wires[i].rect[2]
+        }) {
+            index.order.retain(|i| !changed.contains(i));
+            for &i in &changed {
+                let pos = index
+                    .order
+                    .partition_point(|&j| w[j].rect[0] < w[i].rect[0]);
+                index.order.insert(pos, i);
+            }
+            let mut end = f64::NEG_INFINITY;
+            for (&i, slot) in index.order.iter().zip(&mut index.end) {
+                end = end.max(w[i].rect[2]);
+                *slot = end;
+            }
+        }
+        for &i in &affected {
+            graph.roots[i] = i;
+        }
+        for &i in &affected {
+            let a = &w[i];
+            let lo = index.end.partition_point(|&end| a.rect[0] - end > limit);
+            let hi = index
+                .order
+                .partition_point(|&j| w[j].rect[0] - a.rect[2] <= limit);
+            for &j in &index.order[lo.min(hi)..hi] {
+                if i == j || a.layer != w[j].layer {
+                    continue;
+                }
+                let (dx, dy) = gap(a.rect, w[j].rect);
+                if dx.max(0.).hypot(dy.max(0.)) <= limit {
+                    join(&mut graph.roots, i, j);
+                }
+            }
+        }
+        for i in 0..w.len() {
+            graph.roots[i] = root(&mut graph.roots, i);
+        }
+        Some((graph, affected.len()))
+    }
+}
+
+fn build_graph(n: &Net, tol: f64) -> WireGraph {
     let w = &n.wires;
     let base = w.len();
-    let mut p: Vec<_> = (0..base + n.vias.len()).collect();
+    let mut p: Vec<_> = (0..base).collect();
     // Layer-local sweep. Keep equality at the connectivity tolerance.
     let mut order: Vec<_> = (0..base).collect();
     order.sort_unstable_by(|&i, &j| {
@@ -207,8 +394,24 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
         }
         active.push(i);
     }
-    let index = WireIndex::new(w);
-    let cuts = ViaIndex::new(&n.vias);
+    for i in 0..base {
+        p[i] = root(&mut p, i);
+    }
+    WireGraph {
+        roots: p,
+        index: WireIndex::new(w),
+        cuts: ViaIndex::new(&n.vias),
+    }
+}
+
+fn check_net(n: &Net, tol: f64, bounds: Box4, graph: WireGraph) -> NetResult {
+    let (mut opens, mut drops, mut findings) = (0, 0, Vec::new());
+    let w = &n.wires;
+    let base = w.len();
+    let mut p = graph.roots.clone();
+    p.extend(base..base + n.vias.len());
+    let index = &graph.index;
+    let cuts = &graph.cuts;
     for (i, v) in n.vias.iter().enumerate() {
         for &j in index.query(w, v.x, v.size * 0.5 + tol + 0.05) {
             let s = &w[j];
@@ -273,6 +476,7 @@ fn check_net(n: &Net, tol: f64, bounds: Box4) -> NetResult {
     }
 
     NetResult {
+        graph,
         opens,
         drops,
         findings,
@@ -332,6 +536,7 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
         }
     }
     let mut hits = 0;
+    let (mut local, mut rebuilt) = (0usize, 0usize);
     for n in a.nets {
         let key = (n.net.clone(), a.bounds.map(f64::to_bits), a.tol.to_bits());
         if cache.entries.len() >= 512 && !cache.entries.contains_key(&key) {
@@ -345,15 +550,33 @@ pub fn cached(a: Audit, cache: &mut NetCache) -> Value {
             hits += 1;
             result
         } else {
-            let row = check_net(&n, a.tol, a.bounds);
-            cache.entries.remove(&key);
+            let patch = cache
+                .entries
+                .remove(&key)
+                .and_then(|(prev, row)| WireGraph::update(row.graph, &prev, &n, a.tol + 0.001));
+            let graph = if let Some((graph, count)) = patch {
+                local += 1;
+                rebuilt += count;
+                graph
+            } else {
+                rebuilt += n.wires.len();
+                build_graph(&n, a.tol)
+            };
+            let row = check_net(&n, a.tol, a.bounds, graph);
             &cache.entries.entry(key).or_insert_with(|| (n, row)).1
         };
         opens += result.opens;
         drops += result.drops;
         findings.extend(result.findings.iter().take(100 - findings.len()).cloned());
     }
-    json!({"schema":"workspace-evidence-v1","net_hits":hits,"plates":plates,"opens":opens,"drops":drops,"findings":findings})
+    let mut reply = json!({"schema":"workspace-evidence-v1","net_hits":hits,"plates":plates,"opens":opens,"drops":drops,"findings":findings});
+    if let Some(groups) = &a.cut_groups {
+        reply["via_spacing"] = via_spacing(groups, a.tol);
+    }
+    if a.graph_stats {
+        reply["graph_stats"] = json!({"local_nets":local,"rebuilt_wires":rebuilt});
+    }
+    reply
 }
 
 impl Audit {
@@ -369,31 +592,53 @@ pub struct Frames {
     previous: Option<(u64, Vec<Rc<Net>>)>,
 }
 impl Frames {
-    pub fn apply(&mut self, mut v: Value, cache: &mut NetCache) -> Option<Value> {
-        let seq = v["seq"].as_u64()?;
-        let base = v.get("base").cloned();
-        let order = v["order"].take();
-        let mut audit: Audit = serde_json::from_value(v).ok()?;
-        if !audit.valid() {
+    pub fn apply(&mut self, mut audit: Audit, cache: &mut NetCache) -> Option<Value> {
+        let seq = audit.seq?;
+        if !audit.valid() || audit.base.is_some() != audit.order.is_some() {
             return None;
         }
-        if let Some(base) = base {
+        if let Some(base) = audit.base {
             let (last, previous) = self.previous.as_ref()?;
-            if base.as_u64()? != *last || seq <= *last {
+            if base != *last || seq <= *last {
                 return None;
             }
+            let order = audit.order.take()?;
             let mut changed = audit.nets.into_iter();
             let mut seen = HashSet::new();
             let mut nets = Vec::new();
-            for entry in order.as_array()? {
+            for entry in &order {
                 if entry.is_null() {
                     nets.push(changed.next()?);
                 } else {
-                    let i = usize::try_from(entry.as_u64()?).ok()?;
+                    let id = if entry.is_object() {
+                        &entry["from"]
+                    } else {
+                        entry
+                    };
+                    let i = usize::try_from(id.as_u64()?).ok()?;
                     if !seen.insert(i) {
                         return None;
                     }
-                    nets.push(previous.get(i)?.clone());
+                    let mut net = previous.get(i)?.clone();
+                    if entry.is_object() {
+                        // Clone only the vector of handles. A failed patch
+                        // cannot mutate the last acknowledged frame.
+                        let edits = entry["wires"].as_array()?;
+                        if edits.is_empty() || edits.len() > 8 {
+                            return None;
+                        }
+                        let mut touched = HashSet::new();
+                        let wires = &mut Rc::make_mut(&mut net).wires;
+                        for edit in edits {
+                            let (idx, wire): (usize, Wire) =
+                                serde_json::from_value(edit.clone()).ok()?;
+                            if !touched.insert(idx) {
+                                return None;
+                            }
+                            *wires.get_mut(idx)? = Rc::new(wire);
+                        }
+                    }
+                    nets.push(net);
                 }
             }
             if changed.next().is_some() {
@@ -421,13 +666,13 @@ mod tests {
             .map(|i| {
                 let x = (i % 87) as f64 * 0.125 - 5.;
                 let y = (i % 11) as f64 * 0.25;
-                Wire {
+                Rc::new(Wire {
                     layer: format!("M{}", i % 3),
                     rect: [x, y, x + if i % 43 == 0 { 100. } else { 0.125 }, y + 0.5],
                     width: 0.125,
                     role: "sig".into(),
                     ends: vec![],
-                }
+                })
             })
             .collect();
         let index = WireIndex::new(&w);

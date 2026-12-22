@@ -7,32 +7,34 @@ fn worker() -> io::Result<()> {
     let mut cache = workspace::NetCache::default();
     let mut frames = workspace::Frames::default();
     for line in io::stdin().lock().lines() {
-        let request = serde_json::from_str::<serde_json::Value>(&line?);
-        if request
-            .as_ref()
-            .is_ok_and(|v| v["schema"] == "workspace-frame-v1")
-        {
-            let reply = frames
-                .apply(request.unwrap(), &mut cache)
-                .unwrap_or_else(|| serde_json::json!({"resync":true}));
-            writeln!(out, "{}", reply)?;
-            out.flush()?;
-            continue;
-        }
-        let reuse = request.as_ref().is_ok_and(|v| v["reuseNets"] == true);
-        let result = request
-            .ok()
-            .filter(|v| v["schema"] == "workspace-routing-v1")
-            .and_then(|v| serde_json::from_value::<workspace::Audit>(v).ok())
-            .filter(|a| a.valid())
-            .map(|a| {
-                if reuse {
+        // Decode geometry directly into typed records. Building an intermediate
+        // JSON tree for a large net doubles allocation and traversal work.
+        let line = line?;
+        let result = match serde_json::from_str::<workspace::Audit>(&line) {
+            Ok(a) if a.schema == "workspace-frame-v1" => frames
+                .apply(a, &mut cache)
+                .unwrap_or_else(|| serde_json::json!({"resync":true})),
+            Ok(a) if a.schema == "workspace-routing-v1" && a.valid() => {
+                if a.reuse_nets {
                     workspace::cached(a, &mut cache)
                 } else {
                     workspace::audit(a)
                 }
-            })
-            .unwrap_or_else(|| serde_json::json!({"error":"invalid workspace request"}));
+            }
+            _ => {
+                #[derive(serde::Deserialize)]
+                struct Header {
+                    schema: String,
+                }
+                if serde_json::from_str::<Header>(&line)
+                    .is_ok_and(|h| h.schema == "workspace-frame-v1")
+                {
+                    serde_json::json!({"resync":true})
+                } else {
+                    serde_json::json!({"error":"invalid workspace request"})
+                }
+            }
+        };
         writeln!(out, "{}", result)?;
         out.flush()?;
     }
