@@ -438,3 +438,22 @@ entries are never replaced with animation callback times.
 Use the same measurement harness on both revisions. For revisions without
 Element Timing labels, instrument only the label creation in the baseline
 and leave its event handling and drawing code unchanged.
+
+### Independent and cumulative edits
+
+The browser bridge starts `check_routing.js WORK --preview-edits -`. Each
+JSONL request gives an absolute wire position relative to the verified
+on-disk plan. Its sequence still advances once per accepted request. A
+target switch takes one request: the worker delta restores the previous
+wire and moves the new one together. A fallback that audited temporary
+geometry discards its fast-path baseline before the next preview.
+
+For incremental scripts that need earlier changes to remain in effect, keep
+using `--edits -`. The Node API defaults to cumulative edits as well. Pass
+`{isolated:true}` to `auditEdits` for the browser semantics. Neither mode
+saves the plan.
+
+The six independent timed drags select M4 wires 0, 0, 1, 1, 0, 1 following
+an initial drag of wire 0. For this sequence, samples 3, 5 and 6 (one-based)
+switch targets. Pool raw samples across runs before computing nearest-rank
+p95 at sorted position ceil(0.95 * count), using one-based positions.

@@ -334,7 +334,7 @@ function planVerifier(file) {
   return {digest,verify};
 }
 
-async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
+async function* auditEdits(work, edits, {rulesPath, stats={}, isolated=false}={}) {
   const dist = path.resolve(work,"dist");
   const files = ["design","initial-plan","reviewed-placement","geometry","shared-layout",
     "placement-review","physical-layout","physical-plan","routing-plan"].map(x=>x+".js");
@@ -357,7 +357,7 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       throw new Error("workspace changed; restart auditEdits");
   }
   const owner = createAuditCache();
-  const session = {owner,stats:owner.stats,pieces:owner.pieces};
+  const session = {owner,stats:owner.stats,pieces:owner.pieces,isolated};
   const plan = readRouting(path.join(dist,"routing-plan.js"),session,true);
   const rules = loadRules(rulesPath,dist);
   let fast = null, seq = 0;
@@ -419,7 +419,10 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
       } else {
         fast.positions = new Map();
         let j = 0;
-        for (let i=0;i<wires.length;i++) if (wires[i][1]===net) fast.positions.set(i,j++);
+        // Child shapes follow the top-level wires and need no edit index.
+        for (let i=0;i<wires.length && j<target.top;i++) {
+          if (wires[i][1]===net) fast.positions.set(i,j++);
+        }
         fast.foreign = new Map();
         if (fast.targets.size>=4) fast.targets.delete(fast.targets.keys().next().value);
         fast.targets.set(net,{positions:fast.positions,foreign:fast.foreign});
@@ -464,9 +467,17 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
     const pairs = result.counts.short+result.counts.spacing;
     fast.conflict = pairs || result.counts.importedInternal ? index : undefined;
     const target = fast.target;
-    target.wires = target.wires.slice();
+    const priorWires = target.wires;
+    target.wires = priorWires.slice();
     target.wires[fast.positions.get(index)] = {layer,x0,y0,x1,y1,width,role,rect,ends:[[x0,y0],[x1,y1]]};
     const r = yield input;
+    // The transport keeps its last acknowledged arrays. Revert only our
+    // local view so its next delta includes both undo and move in one frame.
+    if (isolated) {
+      target.wires = priorWires;
+      fast.originals.clear();
+      fast.conflict = undefined;
+    }
     if (!validEvidence(r) || r.plates) return yield* full();
     result.counts.openNet = r.opens;
     result.counts.floatingDrop = r.drops;
@@ -476,11 +487,21 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
     stats.local++;
     return result;
   }
+  function* preview(edit) {
+    const wires=plan.masters?.[session.rootMaster]?.wires;
+    const original=wires?.[edit?.index];
+    const baseline=fast;
+    const report=yield* apply(edit);
+    wires[edit.index]=original;
+    // A full fallback built its indexes from the temporary geometry.
+    if(fast!==baseline)fast=null;
+    return report;
+  }
   async function* jobs() {
     yield full();
     for await (const edit of edits) {
       verify();
-      yield apply(edit);
+      yield isolated ? preview(edit) : apply(edit);
     }
   }
   stats.full=stats.local=0;
@@ -879,21 +900,24 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
     if (!byLayer.has(m.layer)) byLayer.set(m.layer, []);
     byLayer.get(m.layer).push(m);
   }
+  // Isolated previews check the moved wire against their baseline directly.
+  // Skip the redundant per-row reuse table for the initial sweep.
+  const sweepCache = cache?.isolated ? null : cache;
   for (const [layer, unsorted] of byLayer.entries()) {
     const minS = rules.minSpacing[layer] ?? 0.20;
-    const list = sweepOrder(cache, JSON.stringify([rootNode.master,"layer",layer]), unsorted, a=>a.rect[0]);
+    const list = sweepOrder(sweepCache, JSON.stringify([rootNode.master,"layer",layer]), unsorted, a=>a.rect[0]);
     // A clean row is reusable only if its entire old candidate interval
     // is unchanged and the first excluded element is still out of range.
     const slot = JSON.stringify([rootNode.master,layer,minS,tol,!!native]);
-    const old = cache?.owner.windows.get(slot);
+    const old = sweepCache?.owner.windows.get(slot);
     const rows = [];
     const dirty = [0];
-    if (cache) {
+    if (sweepCache) {
       for (const [i,item] of list.entries()) {
         rows.push({item});
         dirty.push(dirty[i] + Number(!sameMetal(old?.[i]?.item,item)));
       }
-      remember(cache.owner.windows,slot,rows,128);
+      remember(sweepCache.owner.windows,slot,rows,128);
     }
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
@@ -901,7 +925,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
       if (end <= list.length && dirty[i] === dirty[end] &&
           (end === list.length || list[end].rect[0]-a.rect[2] >= minS-tol)) {
         rows[i].end = end;
-        cache.stats.skipped++;
+        sweepCache.stats.skipped++;
         continue;
       }
       const before = counts.short+counts.spacing+counts.importedInternal;
@@ -912,7 +936,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
         if (a.net === b.net) continue;
         checkMetalPair(a,b,layer,minS,tol,native,counts,violations);
       }
-      if (cache && before === counts.short+counts.spacing+counts.importedInternal)
+      if (sweepCache && before === counts.short+counts.spacing+counts.importedInternal)
         rows[i].end = j;
     }
   }
@@ -1060,7 +1084,7 @@ function* workspaceSteps(workDir, rulesPath, targetMaster, cache, preview) {
   };
 }
 
-async function streamEdits(work,rulesPath,file) {
+async function streamEdits(work,rulesPath,file,isolated) {
   const input = file==="-" ? process.stdin : fs.createReadStream(file);
   const lines = require("node:readline").createInterface({input,crlfDelay:Infinity});
   async function* edits() {
@@ -1070,7 +1094,7 @@ async function streamEdits(work,rulesPath,file) {
   const iterator = lines[Symbol.asyncIterator]();
   let ok = true;
   try {
-    for await (const frame of auditEdits(work,edits(),{rulesPath})) {
+    for await (const frame of auditEdits(work,edits(),{rulesPath,isolated})) {
       if (!process.stdout.write(JSON.stringify(frame)+"\n"))
         await require("node:events").once(process.stdout,"drain");
       ok = frame.report.ok;
@@ -1084,19 +1108,20 @@ async function streamEdits(work,rulesPath,file) {
 
 if (require.main === module) {
   const args = process.argv.slice(2);
-  let workDir = null, rulesPath = null, master = null, editsFile = null;
+  let workDir = null, rulesPath = null, master = null, editsFile = null, isolated = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--rules") rulesPath = args[++i];
     else if (args[i] === "--master") master = args[++i];
+    else if (args[i] === "--preview-edits") { isolated=true; editsFile=args[++i]; }
     else if (args[i] === "--edits") editsFile = args[++i];
     else if (!workDir) workDir = args[i];
   }
   if (!workDir || editsFile===undefined || (editsFile!==null && master)) {
-    console.error("Usage: node check_routing.js WORK [--rules RULES.json] [--master LIB/CELL | --edits FILE.jsonl|-]");
+    console.error("Usage: node check_routing.js WORK [--rules RULES.json] [--master LIB/CELL | --edits FILE.jsonl|- | --preview-edits FILE.jsonl|-]");
     process.exit(2);
   }
   if (editsFile!==null) {
-    streamEdits(workDir,rulesPath,editsFile).catch(err=>{
+    streamEdits(workDir,rulesPath,editsFile,isolated).catch(err=>{
       console.error(err.message);
       process.exitCode=2;
     });

@@ -310,7 +310,7 @@ class WirePreview:
                     self.version = self.seq = 0
                     self.index = self.token = None
                     self.proc = subprocess.Popen(
-                        ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--edits", "-"],
+                        ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--preview-edits", "-"],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=preview_environment())
                 proc = self.proc
                 deadline = threading.Timer(15, proc.kill)
@@ -326,16 +326,11 @@ class WirePreview:
                         expected = None
                         if start:
                             require(req["master"] == self.master, "wrong master")
-                            # Absolute moves replace the previous preview on the same
-                            # wire. Restore a different wire before switching targets.
-                            if self.index is not None and self.index == req["index"]:
-                                require(req["expected"] == self.original, "stale selection")
-                            else:
-                                if self.index is not None:
-                                    self.exchange(self.original[2:6])
-                                expected = self.original = req["expected"]
-                                require(isinstance(expected, list), "invalid selection")
-                                self.index = req["index"]
+                            # Node applies each preview to the disk baseline.
+                            # Switching targets requires no intermediate undo RPC.
+                            expected = req["expected"]
+                            require(isinstance(expected, list), "invalid selection")
+                            self.index = req["index"]
                             self.seq = 0
                             self.token = uuid.uuid4().hex
                         frame = self.exchange(req["coords"], expected)

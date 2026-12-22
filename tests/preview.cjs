@@ -39,7 +39,31 @@ async function check(binary) {
   if (binary) assert(stats.local>0 && stats.full>1);
   assert.equal(fs.readFileSync(file,"utf8"),base);
 }
+async function checkIsolated(binary) {
+  process.env.FLOORPLAN_CORE_BIN=binary;
+  const stats={};
+  // Move through a short, change targets within A, then cross nets without
+  // sending an intervening undo. Every reference starts at disk geometry.
+  const requests=[[0,119],[2,118],[1,100],[0,113],[1,140],[0,100]].map(
+    ([i,x],seq)=>({base:seq,index:offset+i,expected:wires[offset+i],coords:[x,100,x+4,100]}));
+  let count=0;
+  for await(const {seq,report} of auditEdits(work,requests,{stats,isolated:true})) {
+    assert.equal(seq,count++);
+    const copy=JSON.parse(base.slice(base.indexOf("{"),-1));
+    if(seq) {
+      const edit=requests[seq-1];
+      copy.masters["demo/receiver"].wires[edit.index].splice(2,4,...edit.coords);
+    }
+    fs.writeFileSync(reference+"/dist/routing-plan.js","globalThis.ROUTING_PLAN="+JSON.stringify(copy)+";");
+    assert.deepEqual(report,auditWorkspace(reference));
+  }
+  assert.equal(count,requests.length+1);
+  if(binary)assert.deepEqual(stats,{full:1,local:requests.length});
+  assert.equal(fs.readFileSync(file,"utf8"),base);
+}
 async function main() {
+  await checkIsolated("");
+  await checkIsolated(bin);
   await check("");
   await check(bin);
   // Width findings stay first across equal-X overlaps, undo, and net switches.
