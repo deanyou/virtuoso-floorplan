@@ -7,6 +7,8 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
+import threading
 import sys
 import time
 import uuid
@@ -227,6 +229,75 @@ class Store:
         return self.public(ident)
 
 
+class WirePreview:
+    """One isolated drag per bridge. A new drag supersedes the previous token."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = self.timer = None
+
+    def close(self):
+        if self.timer:
+            self.timer.cancel()
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc = None
+
+    def expire(self, proc, seq):
+        with self.lock:
+            if self.proc is proc and self.seq == seq:
+                self.close()
+
+    def run(self, req):
+        require(isinstance(req, dict), "invalid preview")
+        with self.lock:
+            start = "token" not in req
+            if not start:
+                require(self.proc and req["token"] == self.token and
+                        req.get("base") == self.seq, "preview expired")
+            try:
+                if start:
+                    self.close()
+                    self.token = uuid.uuid4().hex
+                    self.seq = 0
+                    self.index = req["index"]
+                    self.proc = subprocess.Popen(
+                        ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--edits", "-"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                proc = self.proc
+                deadline = threading.Timer(15, proc.kill)
+                deadline.daemon = True
+                deadline.start()
+                try:
+                    if start:
+                        initial = json.loads(proc.stdout.readline())
+                        require(req["master"] == initial["report"]["root"], "wrong master")
+                        self.fingerprint = initial["fingerprint"]
+                    edit = dict(base=self.seq, fingerprint=self.fingerprint,
+                                index=self.index, coords=req["coords"])
+                    if start:
+                        edit["expected"] = req["expected"]
+                    proc.stdin.write(json.dumps(edit, allow_nan=False).encode() + b"\n")
+                    proc.stdin.flush()
+                    frame = json.loads(proc.stdout.readline())
+                    self.seq += 1
+                    require(frame["seq"] == self.seq and frame["fingerprint"] == self.fingerprint,
+                            "stale preview")
+                finally:
+                    deadline.cancel()
+                if self.timer:
+                    self.timer.cancel()
+                self.timer = threading.Timer(30, self.expire, (proc, self.seq))
+                self.timer.daemon = True
+                self.timer.start()
+                return dict(token=self.token, seq=self.seq, report=frame["report"])
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.close()
+                raise ValueError("preview failed or workspace changed") from exc
+
+
 class Handler(SimpleHTTPRequestHandler):
     def reply_json(self, status, data):
         payload = json.dumps(data, ensure_ascii=False).encode()
@@ -276,6 +347,13 @@ class Handler(SimpleHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not self.valid_host() or (origin and origin != "http://" + self.headers["Host"]) or self.headers.get("X-Floorplan") != "1":
             return self.reply_json(403, {"error": "same-origin request required"})
+        if urlsplit(self.path).path == "/api/wire-preview":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                require(0 < size <= 8192, "invalid preview length")
+                return self.reply_json(200, self.server.preview.run(json.loads(self.rfile.read(size))))
+            except (ValueError, TypeError) as exc:
+                return self.reply_json(400, {"error": str(exc)})
         return self.api(urlsplit(self.path).path, True)
 
     def api(self, path, post):
@@ -338,7 +416,12 @@ def main():
             if args.open:
                 import webbrowser
                 webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
-            server.serve_forever()
+            server.preview = WirePreview()
+            try:
+                server.serve_forever()
+            finally:
+                with server.preview.lock:
+                    server.preview.close()
         return
     store = Store(args.db)
     try:

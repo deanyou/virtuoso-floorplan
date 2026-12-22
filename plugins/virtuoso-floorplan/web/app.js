@@ -187,7 +187,8 @@
           const op=activeNet?(isHit?0.98:0.10):baseOp;
           const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
             stroke:isHit?col:"none","stroke-width":isHit?1.2:0,"data-route-net":net,"data-wire-layer":lyr},lg);
-          el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm");
+          r.wireSegment=seg;
+          el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm"+(current===root?" · Shift 拖动只读预览":""));
         }
       }
     }
@@ -575,6 +576,7 @@
     }
   }
   function draw() {
+    clearPreview();
     schematic.sync(current,chosen,selected,tracedNet);
     $("layoutLocate").disabled=!chosen.size;
     if(!cam)fit();
@@ -661,6 +663,75 @@
     ev.preventDefault();
     if(!ev.repeat)transform(ev.ctrlKey?"vertical":ev.shiftKey?"horizontal":"clockwise");
   },true);
+  // Keep the saved model untouched. Coalesce moves while one audit is in flight.
+  let preview=null;
+  function clearPreview() {
+    if(!preview)return;
+    preview.ghost.remove();
+    preview.status.remove();
+    preview=null;
+  }
+  async function auditMove(p) {
+    if(p.busy)return;
+    p.busy=true;
+    try {
+      while(preview===p && p.next) {
+        const coords=p.next;
+        p.next=null;
+        const response=await fetch("/api/wire-preview",{
+          method:"POST",headers:{"X-Floorplan":"1","Content-Type":"application/json"},
+          body:JSON.stringify({...p.session,coords})
+        });
+        if(!response.ok)throw Error();
+        const {token,seq,report}=await response.json();
+        p.session={token,base:seq};
+        if(preview!==p || p.next)continue;
+        const counts=Object.entries(report.counts).filter(([,n])=>n).map(([k,n])=>k+" "+n);
+        p.status.textContent="只读预览 · "+(report.ok?"通过":"未通过")+" "+counts.join(" · ")+" ×";
+      }
+    } catch {
+      p.pid=null;
+      p.status.textContent="预览不可用或已过期，请刷新后重试 ×";
+    } finally {p.busy=false;}
+  }
+  function moveWire(ev) {
+    const p=preview;
+    const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
+    if(dx===p.dx && dy===p.dy)return;
+    p.dx=dx;p.dy=dy;
+    p.ghost.setAttribute("transform","translate("+dx+" "+dy+")");
+    p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
+    p.status.textContent="只读预览 · 检查中…";
+    auditMove(p);
+  }
+  svg.addEventListener("pointerdown",ev=>{
+    if(ev.button!==0 || drag)return;
+    clearPreview();
+    const seg=ev.target.wireSegment;
+    if(!ev.shiftKey || !seg || current!==root)return;
+    ev.stopImmediatePropagation();
+    const ghost=ev.target.cloneNode(false);
+    ghost.style.cssText="pointer-events:none;stroke:white;stroke-dasharray:4 2;fill-opacity:.5";
+    svg.append(ghost);
+    const status=document.createElement("button");
+    status.id="wirePreview";
+    status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px";
+    status.onclick=clearPreview;
+    document.body.append(status);
+    preview={pid:ev.pointerId,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,ghost,status,
+      dx:0,dy:0,session:{master:root.master,index:currentRouting().wires.indexOf(seg),expected:seg}};
+    svg.setPointerCapture(ev.pointerId);
+    status.textContent="移动导线以预览 · 不保存 ×";
+  });
+  svg.addEventListener("pointermove",ev=>{if(preview?.pid===ev.pointerId)moveWire(ev);});
+  svg.addEventListener("pointerup",ev=>{
+    if(preview?.pid===ev.pointerId){
+      moveWire(ev);
+      preview.pid=null;
+      if(!preview.dx && !preview.dy)clearPreview();
+    }
+  });
+  svg.addEventListener("pointercancel",clearPreview);
   svg.addEventListener("pointerdown",ev=>{
     if(ev.button!==0 || drag)return;
     const routeNet=showRouting ? ev.target.closest("[data-route-net]")?.getAttribute("data-route-net") : null;

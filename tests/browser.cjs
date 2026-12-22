@@ -27,6 +27,49 @@ async function main() {
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
 
+    // Audit the final drag position independently on a disposable copy.
+    await page.goto(url);
+    await page.locator("#toggleRouting").click();
+    const file = path.join(work,"dist/routing-plan.js");
+    const saved = fs.readFileSync(file,"utf8");
+    const frames = [];
+    page.on("response", response => {
+      if(response.url().endsWith("/api/wire-preview"))
+        frames.push({edit:response.request().postDataJSON(),result:response.json()});
+    });
+    const wire = page.locator("#svg [data-wire-layer=M4]").first();
+    const box = await wire.boundingBox();
+    const x = box.x+box.width/2, y = box.y+box.height/2;
+    await page.mouse.move(x,y);
+    await page.keyboard.down("Shift");
+    await page.mouse.down();
+    const ready = ()=>page.waitForFunction(()=>document.querySelector("#wirePreview")?.textContent.includes("通过"),null,{timeout:5000});
+    await page.mouse.move(x+10,y);
+    await ready();
+    await page.mouse.move(x+45,y+12,{steps:5});
+    await page.mouse.up();
+    await page.keyboard.up("Shift");
+    await ready();
+    assert.ok(frames.length>=2);
+    const {edit,result} = frames.at(-1);
+    const frame = await result;
+    assert.equal(frame.seq,frames.length);
+    const copy = path.join(tmp,"reference");
+    fs.cpSync(work,copy,{recursive:true});
+    const plan = JSON.parse(saved.slice(saved.indexOf("{"),saved.lastIndexOf("}")+1));
+    const segment = plan.masters["demo/receiver"].wires[frames[0].edit.index];
+    assert.notDeepEqual(segment.slice(2,6),edit.coords);
+    segment.splice(2,4,...edit.coords);
+    fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(plan)+";");
+    assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
+    assert.equal(fs.readFileSync(file,"utf8"),saved);
+    const postPreview = data=>page.request.post(url+"api/wire-preview",{data,headers:{"X-Floorplan":"1"}});
+    assert.equal((await postPreview(edit)).status(),400); // replay
+    assert.equal((await postPreview({...frames[0].edit,expected:[]})).status(),400);
+    assert.equal((await postPreview({...edit,base:frame.seq})).status(),400); // superseded
+    await page.locator("#wirePreview").click();
+    await page.goto("about:blank");
+
     // 1. Open input_pair with multi-finger selection & schematic sync
     await page.goto(url + "#instance=receiver/A/QA");
     assert.equal(await page.locator('#svg [data-selected="true"]').count(), 4);

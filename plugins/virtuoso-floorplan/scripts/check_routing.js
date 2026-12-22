@@ -352,11 +352,13 @@ async function* auditEdits(work, edits, {rulesPath, stats={}}={}) {
     const wires = plan.masters?.[session.rootMaster]?.wires;
     if (!edit || typeof edit!=="object") throw new Error("invalid wire edit");
     const {index,coords} = edit;
-    if (Object.keys(edit).some(k=>!["base","index","coords","fingerprint"].includes(k)) ||
+    if (Object.keys(edit).some(k=>!["base","index","coords","fingerprint","expected"].includes(k)) ||
         (edit.fingerprint!==undefined && edit.fingerprint!==base) || edit.base!==seq || !Number.isSafeInteger(index) || index<0 || !wires?.[index] ||
         !Array.isArray(coords) || coords.length!==4 || !Array.from(coords).every(Number.isFinite))
       throw new Error("invalid or stale wire edit");
     const seg = wires[index];
+    if (edit.expected!==undefined && JSON.stringify(edit.expected)!==JSON.stringify(seg))
+      throw new Error("stale wire selection");
     const [layer,net] = seg;
     const width = seg[6], role = seg[7] ?? "sig";
     const [x0,y0,x1,y1] = coords;

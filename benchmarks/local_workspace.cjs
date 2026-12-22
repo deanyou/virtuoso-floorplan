@@ -39,6 +39,40 @@ async function measure(cache) {
   const sorted=times.slice(1).sort((a,b)=>a-b);
   return {rows,checks,writes,cold:times[0],median:(sorted[2]+sorted[3])/2};
 }
+// Include loopback HTTP, Python and JSONL costs, excluding browser rendering.
+// Repeatedly move the same wire between the first two reference states.
+async function bridgePreview(rows) {
+  const child = require("node:child_process").spawn(process.env.PYTHON || "python3",
+    [path.resolve(__dirname,"../plugins/virtuoso-floorplan/scripts/bridge.py"),
+     "--work",work,"serve","--port","0"],{stdio:["ignore","pipe","inherit"]});
+  const lines = require("node:readline").createInterface({input:child.stdout});
+  try {
+    const line = (await lines[Symbol.asyncIterator]().next()).value;
+    const url = line.match(/http:\/\/127\.0\.0\.1:\d+\//)[0];
+    let session={master:"demo/receiver",index:top.wires.length-extra.length+1,expected:extra[1]};
+    const times=[];
+    for(let i=0;i<13;i++) {
+      const y=i%2 ? 100 : 105;
+      const start=performance.now();
+      const response=await fetch(url+"api/wire-preview",{
+        method:"POST",headers:{"X-Floorplan":"1","Content-Type":"application/json"},
+        body:JSON.stringify({...session,coords:[extra[1][2],y,extra[1][4],y]}),
+        signal:AbortSignal.timeout(20000)
+      });
+      assert.equal(response.status,200);
+      const {token,seq,report}=await response.json();
+      times.push(performance.now()-start);
+      assert.equal(seq,i+1);
+      assert.deepEqual(report,rows[i%2 ? 0 : 1]);
+      session={token,base:seq};
+    }
+    const warm=times.slice(1).sort((a,b)=>a-b);
+    return {cold:times[0],median:(warm[5]+warm[6])/2,max:warm.at(-1),samples:warm.length};
+  } finally {
+    lines.close();
+    child.kill();
+  }
+}
 (async()=>{
   const cache=createAuditCache();
   const full=await measure(null);
@@ -75,6 +109,11 @@ async function measure(cache) {
     assert.equal(stats.local,6);
     const warm=times.slice(1).sort((a,b)=>a-b);
     preview={stats,cold:times[0],edits:times.slice(1),median:(warm[2]+warm[3])/2};
+  }
+  if (process.env.FLOORPLAN_BENCH_HTTP==="1") {
+    const saved=fs.readFileSync(file);
+    preview.http=await bridgePreview(full.rows);
+    assert.deepEqual(fs.readFileSync(file),saved);
   }
   const digest = require("node:crypto").createHash("sha256").update(JSON.stringify(inc.rows)).digest("hex");
   console.log(JSON.stringify({preview,digest,endpointChecks:inc.checks,writeMs:inc.writes,coldMs:[full.cold,inc.cold],editMs:[full.median,inc.median],stats:cache.stats}));
