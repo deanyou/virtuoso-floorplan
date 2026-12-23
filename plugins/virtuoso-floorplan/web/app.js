@@ -719,9 +719,12 @@
   let preview=null, presented=0;
   function clearPreview() {
     if(!preview)return;
-    preview.overlay.remove();
-    preview.status.remove();
+    const p=preview;
     preview=null;
+    if(p.pid!==null && svg.hasPointerCapture(p.pid))svg.releasePointerCapture(p.pid);
+    if(p.paint!=null)cancelAnimationFrame(p.paint);
+    p.overlay.remove();
+    p.status.remove();
   }
   // Share one decoder across drags. Transfer bytes instead of cloning
   // potentially large findings arrays onto the UI thread.
@@ -796,20 +799,31 @@
         p.status.replaceChildren(label);
       }
     } catch {
-      p.pid=null;
-      p.status.textContent="预览不可用或已过期，请刷新后重试 ×";
+      if(preview===p) {
+        if(p.pid!==null && svg.hasPointerCapture(p.pid))svg.releasePointerCapture(p.pid);
+        p.pid=null;
+        p.status.textContent="预览不可用或已过期，请刷新后重试 ×";
+      }
     } finally {p.busy=false;}
   }
-  function moveWire(ev) {
+  function moveWire(ev,final=false) {
     const p=preview;
     const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
-    if(dx===p.dx && dy===p.dy)return;
-    p.dx=dx;p.dy=dy;
-    // Coalesce visual updates only. Start the audit in the input task.
-    if(!p.paint)p.paint=requestAnimationFrame(()=>{
+    const changed=dx!==p.dx || dy!==p.dy;
+    if(changed){p.dx=dx;p.dy=dy;}
+    if(final) {
+      // Release must leave the ghost at the final coordinates even if the
+      // previous raw sample already queued a transform for the next frame.
+      if(p.paint!=null)cancelAnimationFrame(p.paint);
       p.paint=null;
-      if(preview===p)p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
-    });
+      p.ghost.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
+    } else if(changed && p.paint==null) {
+      p.paint=requestAnimationFrame(()=>{
+        p.paint=null;
+        if(preview===p)p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
+      });
+    }
+    if(!changed)return;
     p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
     if(!p.busy)p.status.textContent="只读预览 · 检查中…";
     auditMove(p);
@@ -855,12 +869,17 @@
   });
   svg.addEventListener("pointerup",ev=>{
     if(preview?.pid===ev.pointerId){
-      moveWire(ev);
+      moveWire(ev,true);
       preview.pid=null;
       if(!preview.dx && !preview.dy)clearPreview();
     }
   });
-  svg.addEventListener("pointercancel",clearPreview);
+  svg.addEventListener("pointercancel",ev=>{
+    if(preview?.pid===ev.pointerId)clearPreview();
+  });
+  svg.addEventListener("lostpointercapture",ev=>{
+    if(preview?.pid===ev.pointerId && !svg.hasPointerCapture(ev.pointerId))clearPreview();
+  });
   svg.addEventListener("pointerdown",ev=>{
     if(ev.button!==0 || drag)return;
     const routeNet=showRouting ? ev.target.closest("[data-route-net]")?.getAttribute("data-route-net") : null;

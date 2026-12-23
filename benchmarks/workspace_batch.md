@@ -476,7 +476,7 @@ the series, running one independent full audit per unique index/coordinate
 pair. Every repeated result must match its corresponding full report. The
 default six-drag mode still covers six different positions.
 
-For nearest-rank p95 and the samples over budget, use the raw JSON:
+For nearest-rank p95, p99 and the samples over budget, use the raw JSON:
 
 ```sh
 python3 - latency.json diagnosis.json <<'PY'
@@ -489,7 +489,8 @@ for path in sys.argv[1:]:
     for key in ("timings", "presentationMs", "dispatchMs", "awaitMs", "paintMs", "serverMs"):
         samples = sorted(data[key])
         print(key, "median", statistics.median(samples),
-              "p95", samples[math.ceil(.95 * len(samples)) - 1], "max", samples[-1])
+              "p95", samples[math.ceil(.95 * len(samples)) - 1],
+              "p99", samples[math.ceil(.99 * len(samples)) - 1], "max", samples[-1])
     for i, elapsed in enumerate(values):
         if elapsed >= 50:
             print(i+1, elapsed, data["profiles"][i] if data["profiles"] else {},
@@ -507,3 +508,151 @@ and MinorGC overlap between first input delivery and the result animation
 callback. They exclude background collection, the Python process and the
 Playwright driver. The optional observers add overhead. Keep diagnostic
 runs separate from performance comparisons.
+
+### Comparing P99 across revisions
+
+Run five fresh sessions of 200 warm drags per revision. Copy the timing
+harness to the baseline checkout (the baseline must use its original app
+and server), use the same release binary and browser for both versions,
+alternate execution order and do not run other tests concurrently. Give
+each session its own initially absent index path.
+
+The additional measurements do not change the timer boundaries:
+`moveMs`, `releaseMs`, and `keyUpMs` partition `dispatchMs`. They include
+Playwright and browser round trips. `inputQueueMs` measures the first
+delivered move's event timestamp to its capture listener; it excludes
+time before Chromium timestamps the event. Neither metric by itself
+identifies OS scheduling. Keep the original `timings` (move through
+release, audited label detection and two animation frames) as the
+end-to-end comparison. `presentationMs` is a separate browser-reported
+presentation interval.
+
+For each run, require all 200 reports and header summaries to match
+the independent full audit at their exact edited coordinates, including
+all repeats. Preserve the routing file without modification. The harness
+also requires a native connectivity backend, 100,000+ flattened metals
+and at least 1024 visible fixture wires.
+
+Use nearest-rank P99 (sorted sample at one-based index ceil(0.99*N)).
+Pool all 1,000 samples per revision and report each run separately too.
+Do not drop slow observations or substitute presentation timing for
+the end-to-end timing.
+
+For a separate diagnostic run, also set `FLOORPLAN_DIAG_FRAMES=1`.
+`frameWaits` divides the existing two-animation-frame wait into time
+inside Chromium before its first callback, time between the callbacks and
+the remaining host round trip. Keep these runs out of the pooled A/B
+performance matrix because they return additional timing data.
+
+The final pointer release must apply the ghost coordinates immediately
+and cancel its outstanding animation callback, even if the last motion
+already sent the exact same audit coordinates. Intermediate motion remains
+coalesced in animation frames, and the audit still starts in the input
+task. Tests hold frame callbacks during a real browser drag and check the
+final transform before releasing them, and exercise no-motion release,
+unexpected loss of pointer capture and late responses from a closed drag.
+
+#### Rejected implementations (Linux, five 200-drag sessions each)
+
+Chrome for Testing headless shell 151.0.7922.34, Node 24.24.0,
+same existing release Rust executable, demo with 100k additional
+synthetic wires (1,034 rendered wire rectangles on this viewport).
+A/B order alternated for the pooled baseline and persistent-surface
+experiment. The subsequent direct-transform experiment was run as a
+separate group on the same host. All 3,000 reports matched their
+independent full-audit references.
+
+| Variant | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | At most 50 ms |
+|---|---:|---:|---:|---:|---:|
+| 4eabca1f baseline | 46.38 | 47.94 | 63.72 | 103.30 | 960/1000 |
+| Persistent ghost/status and sibling pointer capture | 46.47 | 48.44 | 75.21 | 116.96 | 955/1000 |
+| Direct transform on every input, isolated status paint, 4 MiB exact file compare | 46.36 | 48.43 | 77.70 | 114.39 | 956/1000 |
+
+The two experiments did not meet the tail-latency objective and were
+discarded. In particular, the latter changed file verification and
+produced no convincing server improvement, so the 256 KiB exact-byte
+comparison is retained. Baseline per-run P99: 53.26, 72.32, 63.08,
+80.84, 62.49 ms. Persistent surface: 62.84, 79.59, 79.48, 59.76, 72.06.
+These are observed wall-clock distributions, not deterministic costs.
+
+#### Final release-frame correction (five additional 200-drag sessions)
+
+The final implementation restores the original capture target, coalesced
+intermediate motion and plan verifier. Only release/cancellation scheduling,
+stale response handling and diagnostics remain. In this group all 1,000
+reports again matched full reports (12 distinct positions per session),
+all original plan bytes were unchanged, 1,000/1,000 first movements used
+raw events, and 1,000/1,000 presentation samples were recorded. This group
+ran after the rejected experiments, not interleaved with the baseline.
+
+| Metric (ms unless noted) | 4eabca1f | Final |
+|---|---:|---:|
+| E2E P50 | 46.38 | 46.38 |
+| E2E P95 | 47.94 | 48.30 |
+| E2E P99 | 63.72 | 67.97 |
+| E2E max | 103.30 | 116.79 |
+| E2E at most 50 ms | 960/1000 | 958/1000 |
+| Mouse move call P99 | 21.80 | 24.79 |
+| Mouse release call P99 | 4.21 | 5.07 |
+| Shift release call P99 | 3.04 | 2.59 |
+| Renderer input queue P99 | 0.60 | 1.00 |
+| All input dispatch P99 | 24.85 | 29.81 |
+| Label detection after dispatch P99 | 8.09 | 7.25 |
+| Two-frame wait P99 | 36.66 | 35.19 |
+| Browser presentation P95 | 34.70 | 34.30 |
+| Browser presentation P99 | 41.90 | 45.70 |
+| Server P99 | 9.26 | 10.13 |
+
+Per-run final E2E P99: 62.16, 62.17, 64.25, 80.21, 80.07 ms.
+The P99 50 ms objective remains unmet; pooled E2E P99 increased 4.25 ms
+versus the baseline and P95 increased 0.36 ms. Individual timings are
+variable. Releasing the ghost without its pending frame is verified by
+a regression, but these wall-clock results do not establish a latency win.
+
+Three representative final outliers:
+
+| E2E | Dispatch | Label detection | Two-frame wait | Server | Presentation |
+|---:|---:|---:|---:|---:|---:|
+| 116.79 | 29.81 | 56.67 | 30.31 | 5.48 | 51.20 |
+| 104.22 | 14.09 | 13.93 | 76.20 | 8.74 | 26.90 |
+| 94.00 | 60.87 | 2.45 | 30.68 | 3.99 | 62.10 |
+
+The 104 ms example had already presented in 26.9 ms according to browser
+Element Timing; input/driver and subsequent frame waiting must still be
+included in the original E2E metric. These data do not isolate OS
+scheduling, and headless presentation is not a physical display reading.
+
+#### Separate traced diagnosis (final revision, 200 additional moves)
+
+With frame diagnostics, Node profiling and Chromium GC tracing enabled,
+E2E P99 was 76.88 ms. No timed samples are included in the untraced
+matrix above.
+
+| Stage | Median (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+|---|---:|---:|---:|---:|
+| Wait before first callback | 8.10 | 9.90 | 15.40 | 15.70 |
+| Observed gap between callbacks | 16.60 | 16.70 | 16.90 | 20.90 |
+| Remaining host round-trip time | 1.05 | 1.72 | 2.55 | 17.05 |
+| Node workspace file verification | 2.34 | 3.17 | 4.08 | 18.99 |
+| Node runnable wait (Linux schedstat) | 0.00 | 0.37 | 0.52 | 0.93 |
+| Node GC overlap | 0.00 | 0.00 | 0.42 | 0.89 |
+| Renderer main-thread GC overlap | 0.00 | 0.00 | 1.36 | 1.76 |
+
+The slowest diagnostic move took 89.46 ms, with 18.99 ms in file
+verification; the second took 78.96 ms with 58.52 ms input dispatch
+and 4.88 ms server time. Neither overlapped observed GC nor Node
+runnable wait. A 63.49 ms move spent 44.45 ms in the two-frame wait,
+including 17.05 ms outside the browser callbacks. Observed frame gaps
+were near 16.7 ms; this explains why the original two-frame timer has
+little budget for input and scheduling jitter. The host round trip and
+input call include driver and Chromium process communication; their
+exact OS scheduler costs are still unmeasured.
+
+Linux regression on the final correction: locked Cargo all-targets test
+(3 passed) and locked release build, Python pytest (44 passed in each
+explicit-native and default configuration, including Node cache and
+preview checks), both Chromium browser suites, local Router/Verify E2E,
+and workspace and 100k HTTP benchmarks passed. The 20-job workload
+medians were 101.97 ms single, 47.50 ms batch and 11.99 ms cached.
+The HTTP warm median was 17.52 ms (12 edits, max 29.71 ms); excludes
+browser rendering. No physical-display, Windows or live OA validation.

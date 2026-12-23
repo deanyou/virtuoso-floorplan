@@ -132,6 +132,7 @@ async function main() {
     await page.evaluate(tracing=>{
       window.dragSamples=[];
       window.auditSamples=[];
+      window.inputQueueMs=[];
       window.presentations=[];
       const inputs=new Map();
       let start,eventTime;
@@ -156,6 +157,7 @@ async function main() {
         if(e.type==="pointerrawupdate")window.rawSamples++;
         start=performance.now();
         eventTime=e.timeStamp;
+        window.inputQueueMs.push(Math.max(0,start-eventTime));
         if(tracing)performance.mark("wire-sample-start-"+window.dragSamples.length);
       }
       document.addEventListener("pointerrawupdate",capture,true);
@@ -177,7 +179,8 @@ async function main() {
     const pattern=large?[0,0,1,1,0,1]:[0,1];
     const count=Number(process.env.FLOORPLAN_DRAGS || pattern.length);
     assert.ok(Number.isSafeInteger(count) && count>0 && count<=10000);
-    const samples=[],dispatchMs=[],awaitMs=[],paintMs=[];
+    const samples=[],dispatchMs=[],awaitMs=[],paintMs=[],moveMs=[],releaseMs=[],keyUpMs=[];
+    const frameDetail=process.env.FLOORPLAN_DIAG_FRAMES==="1",frameWaits=[];
     let previous=frame;
     for(let step=0;step<count;step++) {
       const n=pattern[step%pattern.length];
@@ -189,15 +192,27 @@ async function main() {
       await page.mouse.down();
       const begin=performance.now();
       await page.mouse.move(cx+16+(step%12),cy);
+      const moved=performance.now();
       await page.mouse.up();
+      const up=performance.now();
       await page.keyboard.up("Shift");
       const released=performance.now();
       await ready();
       const observed=performance.now();
-      await paint();
+      const detail=frameDetail?await page.evaluate(()=>new Promise(done=>{
+        const requested=performance.now();
+        requestAnimationFrame(()=>{
+          const first=performance.now();
+          requestAnimationFrame(()=>done([first-requested,performance.now()-first]));
+        });
+      })):await paint();
       const end=performance.now();
+      if(frameDetail)frameWaits.push({first:detail[0],second:detail[1],roundTrip:end-observed-detail[0]-detail[1]});
       timings.push(end-begin);
       dispatchMs.push(released-begin);
+      moveMs.push(moved-begin);
+      releaseMs.push(up-moved);
+      keyUpMs.push(released-up);
       awaitMs.push(observed-released);
       paintMs.push(end-observed);
       const last=frames.at(-1);
@@ -255,13 +270,15 @@ async function main() {
         assert.ok(presentationMs.every(ms=>Number.isFinite(ms) && ms>=0));
       }
       const auditMs=await page.evaluate(()=>window.auditSamples);
+      const inputQueueMs=await page.evaluate(()=>window.inputQueueMs);
+      assert.equal(inputQueueMs.length,timings.length);
       const renderReady=await page.evaluate(()=>window.dragSamples);
       assert.equal(renderReady.length,timings.length);
       if(process.env.EXPECT_INDEX_HIT)assert.equal(frame.indexHit,process.env.EXPECT_INDEX_HIT==="yes");
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({rendererGcMs,profiles,dispatchMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
@@ -275,6 +292,100 @@ async function main() {
     assert.equal((await postPreview(edit)).status(),400); // replay
     assert.equal((await postPreview({...frames[0].edit,expected:[]})).status(),400);
     assert.equal((await postPreview({...edit,base:frame.seq})).status(),400); // superseded
+
+    // Cancellation must remove both surfaces and release capture.
+    // A stale response must never overwrite the next drag.
+    async function startWire() {
+      await page.mouse.move(x,y);
+      await page.keyboard.down("Shift");
+      await page.mouse.down();
+    }
+    async function releaseWire() {
+      await page.mouse.up();
+      await page.keyboard.up("Shift");
+    }
+    await page.evaluate(()=>{
+      document.addEventListener("pointerdown",e=>{window.wirePointer=e.pointerId;},true);
+    });
+    await startWire();
+    const captured=await page.evaluate(()=>{
+      return document.querySelector("#svg").hasPointerCapture(window.wirePointer);
+    });
+    assert.ok(captured);
+    await releaseWire(); // no move
+    assert.equal(await page.locator("#wirePreview").count(),0);
+    assert.equal(await page.locator("#wireOverlay").count(),0);
+    assert.ok(await page.evaluate(()=>!document.querySelector("#svg").hasPointerCapture(window.wirePointer)));
+    await startWire();
+    // Apply pending capture with the first move, then force a lost capture
+    // while the button is still down. No new audit may be started afterwards.
+    await page.mouse.move(x+4,y);
+    await ready();
+    await page.evaluate(()=>{
+      document.querySelector("#svg").releasePointerCapture(window.wirePointer);
+    });
+    await page.mouse.move(x+3,y);
+    await releaseWire();
+    assert.equal(await page.locator("#wirePreview").count(),0);
+    assert.equal(await page.locator("#wireOverlay").count(),0);
+
+    await startWire();
+    // Hold page-scheduled animation callbacks until after pointerup.
+    // Final coordinates must be applied even when no frame callback runs.
+    await page.evaluate(()=>{
+      window.savedRAF=window.requestAnimationFrame;
+      window.savedCancelRAF=window.cancelAnimationFrame;
+      window.framePending=new Set();
+      window.frameCancelled=0;
+      let sequence=0;
+      window.requestAnimationFrame=()=>{window.framePending.add(++sequence);return sequence;};
+      window.cancelAnimationFrame=id=>{if(window.framePending.delete(id))window.frameCancelled++;};
+    });
+    try {
+      await page.mouse.move(x+29,y);
+      await releaseWire();
+      const finalGhost=await page.evaluate(()=>({
+        transform:document.querySelector("#wireOverlay > div").style.transform,
+        cancelled:window.frameCancelled
+      }));
+      assert.equal(finalGhost.transform,"translate3d(29px, 0px, 0px)");
+      assert.ok(finalGhost.cancelled>=1);
+    } finally {
+      await page.evaluate(()=>{
+        window.requestAnimationFrame=window.savedRAF;
+        window.cancelAnimationFrame=window.savedCancelRAF;
+      });
+    }
+    await ready();
+    await page.locator("#wirePreview").click();
+
+    let unblock;
+    const blocked=new Promise(resolve=>{unblock=resolve;});
+    await page.route("**/api/wire-preview",async route=>{
+      await blocked;
+      await route.fulfill({status:400,body:"stale preview"});
+    },{times:1});
+    try {
+      await startWire();
+      const intercepted=page.waitForRequest(r=>r.url().endsWith("/api/wire-preview"),{timeout:5000});
+      await page.mouse.move(x+17,y);
+      await releaseWire();
+      await intercepted;
+      await page.locator("#wirePreview").click();
+      await startWire();
+      await page.mouse.move(x+23,y);
+      await releaseWire();
+      await ready();
+      const label=await page.locator("#wirePreview").textContent();
+      const oldResponse=page.waitForResponse(r=>r.url().endsWith("/api/wire-preview") && r.status()===400);
+      unblock();
+      await oldResponse;
+      await paint();
+      assert.equal(await page.locator("#wirePreview").textContent(),label);
+      await page.locator("#wirePreview").click();
+      assert.equal(await page.locator("#wireOverlay").count(),0);
+      assert.equal(fs.readFileSync(file,"utf8"),saved);
+    } finally {unblock();}
     await page.goto("about:blank");
 
     // 1. Open input_pair with multi-finger selection & schematic sync
