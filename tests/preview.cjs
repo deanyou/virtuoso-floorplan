@@ -119,6 +119,37 @@ async function main() {
     fs.writeFileSync(file,changed);
     await assert.rejects(stream.next(),/workspace changed/);
   }
+  fs.writeFileSync(file,base);
+  const optional=work+"/dist/signoff-config.json";
+  const saved=fs.existsSync(optional)?fs.readFileSync(optional):null;
+  const override=work+"/preview-rules.json";
+  try {
+    // The auxiliary snapshot must catch creation, removal, equal-length
+    // changes with restored mtime, and changes beyond the retention cap.
+    for(const [initial,changed] of [[null,"{}"],["{}",null],
+        ["{} ","{}\t"],["{}"+" ".repeat(4*1024*1024),"{}"]]) {
+      fs.rmSync(optional,{force:true});
+      if(initial!==null)fs.writeFileSync(optional,initial);
+      const stream=auditEdits(work,[good]);
+      await stream.next();
+      const stat=fs.statSync(optional,{throwIfNoEntry:false});
+      if(changed===null)fs.unlinkSync(optional);
+      else {
+        fs.writeFileSync(optional,changed);
+        if(stat)fs.utimesSync(optional,stat.atime,stat.mtime);
+      }
+      await assert.rejects(stream.next(),/workspace changed|ENOENT/);
+    }
+    fs.writeFileSync(override,"{}");
+    const stream=auditEdits(work,[good],{rulesPath:override});
+    await stream.next();
+    fs.writeFileSync(override,JSON.stringify({minWidth:{M1:0.123}}));
+    await assert.rejects(stream.next(),/workspace changed/);
+  } finally {
+    fs.rmSync(override,{force:true});
+    if(saved===null)fs.rmSync(optional,{force:true});
+    else fs.writeFileSync(optional,saved);
+  }
   fs.writeFileSync(file,before);
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

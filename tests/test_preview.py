@@ -141,3 +141,15 @@ def test_worker_watchdog_rearm_and_expiry():
     assert not replacement.killed.is_set()
     owner.close()
     assert replacement.killed.is_set()
+
+
+def test_scheduler_samples():
+    subprocess.run(["node", "-e", """
+      const assert = require('node:assert/strict');
+      const {delta} = require('./tests/scheduling.cjs');
+      assert.equal(delta(null, [1,2,3]), null);
+      assert.equal(delta([1,2,3], null), null);
+      assert.equal(delta([1,2,3], [2,1,4]), null);
+      assert.deepEqual(delta([1,2,3], [2000001,500002,7]),
+                       {cpuMs:2,waitMs:0.5,slices:4});
+    """], cwd=ROOT, check=True)

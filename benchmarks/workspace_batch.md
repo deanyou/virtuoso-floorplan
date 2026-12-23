@@ -656,3 +656,104 @@ and workspace and 100k HTTP benchmarks passed. The 20-job workload
 medians were 101.97 ms single, 47.50 ms batch and 11.99 ms cached.
 The HTTP warm median was 17.52 ms (12 edits, max 29.71 ms); excludes
 browser rendering. No physical-display, Windows or live OA validation.
+
+### Linux scheduler and verification diagnosis
+
+Use the same browser harness for both checkouts and keep profiling out of
+the scored workload. Run on Linux with access to the child processes'
+procfs entries. For example, from a built checkout with the browser and
+release binary paths exported, use a fresh index per process.
+
+```sh
+export FLOORPLAN_BROWSER_100K=1 FLOORPLAN_DRAGS=200 EXPECT_PRESENTATION=1
+scratch=$(mktemp -d)
+for i in 1 2 3 4 5; do
+  FLOORPLAN_INDEX_FILE="$scratch/index-$i" node tests/browser.cjs > "$scratch/run-$i.json"
+done
+FLOORPLAN_SCHED=1 FLOORPLAN_DIAG_FRAMES=1 FLOORPLAN_TRACE_GC=1 FLOORPLAN_PROFILE=1 \
+  FLOORPLAN_INDEX_FILE="$scratch/diag-index" node tests/browser.cjs > "$scratch/diag.json"
+```
+
+The scheduler probe uses Chromium CDP SystemInfo to identify browser,
+renderer and GPU processes at the start of replay. It reads Linux thread
+schedstat counters for their main threads, named compositor threads and
+the Node Playwright driver. Each scheduling.roles entry corresponds to
+the same column in scheduling.dispatch and scheduling.endToEnd. Each
+row represents one drag. CPU time and runnable queue delay are in ms.
+A null sample means unavailable or regressed counters. Renderer roles
+can repeat, including idle spare processes. A thread created after
+discovery is not sampled. Procfs snapshots are sequential and include
+probe overhead. The driver may wait on IPC or a frame without being
+runnable. These waits do not appear in scheduler queue time.
+
+With tracing enabled, pointerHandlerMs is the summed overlap of renderer
+main-thread pointer raw update, move and up EventDispatch slices with the
+marked interval from first input capture to the result animation callback.
+Missing slices produce null. The CDP trace does not cover the full
+Playwright request round trip. Stages and thread times can overlap.
+
+For each edit, Node verifies the workspace before applying the edit and
+again before returning the report. Auxiliary input bytes captured while
+computing the original digest are compared using one reusable 64 KiB
+buffer. Retention is capped at 4 MiB per session, with the original
+digest checks above that cap. The large routing plan retains its separate
+256 KiB scratch buffer. Verification reads to EOF, including when the
+timestamp and length appear unchanged. External rules and binary identity
+are still checked. In profile mode planMs isolates the large-plan scan
+within verifyMs. fsRead and majorFaults are process-wide resource-usage
+deltas across both checks. They measure filesystem block input operations
+and major page faults, not logical bytes read or read syscall counts.
+
+#### P0 replay against e6934c9
+
+Chrome for Testing headless shell 151.0.7922.34 on Linux, demo plus
+100,000 synthetic wires, 1,034 rendered rectangles. Same release
+binary for both. Two baseline sessions, two candidate sessions, then
+three alternating pairs. Each session used a fresh index and 200 warm
+drags. Each of the 2,000 reports matched a full reference audit cached
+per exact edit (12 unique edits per session). Profiling was off.
+The original timer includes release, label detection and two frames.
+
+| Pooled metric, ms | Baseline | Candidate |
+|---|---:|---:|
+| E2E P50 | 46.36 | 46.47 |
+| E2E P95 | 50.04 | 49.06 |
+| E2E P99 | 76.64 | 72.81 |
+| E2E maximum | 98.39 | 149.83 |
+| At most 50 ms | 949/1000 | 952/1000 |
+| Dispatch P99 | 31.16 | 26.99 |
+| Renderer event queue P99 | 0.90 | 0.70 |
+| Two-frame wait P99 | 35.99 | 46.38 |
+| Browser presentation P99 | 42.60 | 45.70 |
+| Server P50 | 3.37 | 3.11 |
+| Server P99 | 8.47 | 8.44 |
+
+Nearest-rank P99 by session was 61.63 / 62.75 / 80.45 / 73.27 / 94.71
+ms on the baseline and 63.46 / 71.20 / 73.06 / 96.21 / 66.01 ms on
+the candidate. Neither the 50 ms E2E nor 10 ms dispatch P99 target
+was met. Host variation and worse maximum and frame-wait times prevent
+a general speedup claim. No browser flags, timer cuts or outlier removal.
+
+Separate 200-move diagnostics per revision, excluded from the pooled
+scores. All reports matched. P99 verification fell from 5.84 to 4.32 ms
+(median 2.18 to 1.69 ms, maximum 8.53 to 8.60 ms). The 3 ms P99 target
+is still open. The candidate large-plan scan alone took 3.55 ms P99.
+All candidate verification windows recorded zero block inputs and zero
+major faults. This observation is consistent with a warm filesystem
+cache and does not establish cold-storage behavior.
+
+| Diagnostic P99 during dispatch, ms | Baseline | Candidate |
+|---|---:|---:|
+| Playwright driver runnable wait | 2.90 | 4.07 |
+| Chromium browser main runnable wait | 4.89 | 4.43 |
+| Renderer main runnable wait | 1.85 | 5.54 |
+| Renderer compositor runnable wait | 4.45 | 3.34 |
+| GPU Viz compositor runnable wait | 1.52 | 0.84 |
+| Pointer EventDispatch overlap | 1.59 | 1.08 |
+| Instrumented dispatch wall time | 33.54 | 58.88 |
+
+The longest instrumented candidate dispatch took 79.45 ms. The renderer
+main and compositor threads accumulated 7.67 and 4.05 ms runnable wait
+in that window. These overlapping counts explain only part of the wall
+time. The difference between traced and untraced dispatch tails makes
+it especially important to keep the diagnostic runs separate.

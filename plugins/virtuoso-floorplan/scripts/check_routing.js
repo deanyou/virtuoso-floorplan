@@ -88,14 +88,16 @@ function remember(map, key, value, limit) {
   map.set(key, value);
 }
 
-function snapshot(dist, files) {
+function snapshot(dist, files, capture) {
   const h = require("node:crypto").createHash("sha256");
   for (const file of files) {
     try {
       const bytes = fs.readFileSync(path.join(dist,file));
+      capture?.(path.join(dist,file),bytes);
       h.update(String(bytes.length)+":").update(bytes);
     } catch (err) {
       if (err.code !== "ENOENT") throw err;
+      capture?.(path.join(dist,file),null);
       h.update("-");
     }
   }
@@ -315,23 +317,24 @@ function planVerifier(file) {
   const original=fs.readFileSync(file);
   const digest=require("node:crypto").createHash("sha256").update(original).digest("hex");
   const scratch=Buffer.allocUnsafe(Math.min(original.length+1,256*1024));
-  function verify() {
-    const fd=fs.openSync(file,"r");
-    try {
-      let offset=0;
-      for (;;) {
-        const count=fs.readSync(fd,scratch,0,scratch.length,null);
-        if (!count) {
-          if (offset===original.length)return;
-          break;
-        }
-        if (!scratch.subarray(0,count).equals(original.subarray(offset,offset+count)))break;
-        offset+=count;
+  return {digest,verify:()=>compareFile(file,original,scratch)};
+}
+
+function compareFile(file,original,scratch) {
+  const fd=fs.openSync(file,"r");
+  try {
+    let offset=0;
+    for (;;) {
+      const count=fs.readSync(fd,scratch,0,Math.min(scratch.length,original.length-offset+1),null);
+      if (!count) {
+        if (offset===original.length)return;
+        break;
       }
-      throw new Error("workspace changed; restart auditEdits");
-    } finally {fs.closeSync(fd);}
-  }
-  return {digest,verify};
+      if (offset+count>original.length || scratch.compare(original,offset,offset+count,0,count)!==0)break;
+      offset+=count;
+    }
+    throw new Error("workspace changed; restart auditEdits");
+  } finally {fs.closeSync(fd);}
 }
 
 async function* auditEdits(work, edits, {rulesPath, stats={}, isolated=false}={}) {
@@ -344,19 +347,46 @@ async function* auditEdits(work, edits, {rulesPath, stats={}, isolated=false}={}
     ? planVerifier(planPath) : null;
   if(verifier)files.splice(files.indexOf("routing-plan.js"),1);
   const binary = process.env.FLOORPLAN_CORE_BIN;
-  const fingerprint = () => {
-    const stat = binary && fs.statSync(binary,{bigint:true,throwIfNoEntry:false});
-    return require("node:crypto").createHash("sha256")
-      .update(JSON.stringify([dist,snapshot(dist,files),verifier?.digest,loadRules(rulesPath,dist),binary,
-        stat ? String(stat.ino)+"/"+stat.ctimeNs : null])).digest("hex");
+  // Capture exactly the bytes used for the initial digest. Bound extra
+  // retained memory and fall back to hashing for larger auxiliary files.
+  let auxiliary=[], retained=0;
+  const digest=snapshot(dist,files,(file,bytes)=>{
+    retained+=bytes?.length || 0;
+    if(retained>4*1024*1024)auxiliary=null;
+    auxiliary?.push({file,bytes});
+  });
+  const scratch=auxiliary && Buffer.allocUnsafe(65536);
+  const binaryIdentity=()=>{
+    const stat=binary && fs.statSync(binary,{bigint:true,throwIfNoEntry:false});
+    return stat ? String(stat.ino)+"/"+stat.ctimeNs : null;
   };
-  const base = fingerprint();
+  const identity=binaryIdentity(), initialRules=loadRules(rulesPath,dist);
+  const rulesJSON=JSON.stringify(initialRules);
+  const base=require("node:crypto").createHash("sha256")
+    .update(JSON.stringify([dist,digest,verifier?.digest,initialRules,binary,identity])).digest("hex");
   function verify() {
+    const io=stats.profile && process.resourceUsage();
     const started=stats.profile && performance.now();
     verifier?.verify();
-    if (binary !== process.env.FLOORPLAN_CORE_BIN || fingerprint() !== base)
+    const checked=stats.profile && performance.now();
+    if(auxiliary) {
+      for(const {file,bytes} of auxiliary) {
+        if(bytes!==null)compareFile(file,bytes,scratch);
+        else if(fs.statSync(file,{throwIfNoEntry:false}))
+          throw new Error("workspace changed; restart auditEdits");
+      }
+    } else if(snapshot(dist,files)!==digest)throw new Error("workspace changed; restart auditEdits");
+    // Recheck effective rules as well, including external overrides.
+    if(binary!==process.env.FLOORPLAN_CORE_BIN || binaryIdentity()!==identity ||
+        JSON.stringify(loadRules(rulesPath,dist))!==rulesJSON)
       throw new Error("workspace changed; restart auditEdits");
-    if(stats.profile)stats.verifyMs+=performance.now()-started;
+    if(stats.profile) {
+      stats.planMs+=checked-started;
+      stats.verifyMs+=performance.now()-started;
+      const after=process.resourceUsage();
+      stats.fsRead+=after.fsRead-io.fsRead;
+      stats.majorFaults+=after.majorPageFault-io.majorPageFault;
+    }
   }
   const owner = createAuditCache();
   const session = {owner,stats:owner.stats,pieces:owner.pieces,isolated};
@@ -1104,7 +1134,7 @@ async function streamEdits(work,rulesPath,file,isolated) {
   async function* edits() {
     for await (const line of iterator) if (line.trim()) {
       if(observer) {
-        stats.verifyMs=0;
+        stats.verifyMs=stats.planMs=stats.fsRead=stats.majorFaults=0;
         gc=[];
         wait=schedulerWait();
         start=performance.now();
@@ -1123,7 +1153,7 @@ async function streamEdits(work,rulesPath,file,isolated) {
         await new Promise(resolve=>setImmediate(resolve));
         gc.push(...observer.takeRecords());
         const gcMs=gc.reduce((sum,e)=>sum+Math.max(0,Math.min(end,e.startTime+e.duration)-Math.max(start,e.startTime)),0);
-        frame.profile={nodeMs:end-start,verifyMs:stats.verifyMs,gcMs,
+        frame.profile={nodeMs:end-start,verifyMs:stats.verifyMs,planMs:stats.planMs,fsRead:stats.fsRead,majorFaults:stats.majorFaults,gcMs,
           runQueueMs:wait===null || after===null ? null : after-wait};
       }
       if (!process.stdout.write(JSON.stringify(frame)+"\n"))

@@ -123,7 +123,8 @@ async function main() {
     const events=[];
     if(trace) {
       trace.on("Tracing.dataCollected",({value})=>events.push(...value.filter(e=>
-        e.name.startsWith("wire-sample-") || /^(MinorGC|MajorGC)$/.test(e.name))));
+        e.name.startsWith("wire-sample-") || /^(MinorGC|MajorGC)$/.test(e.name) ||
+        (e.name==="EventDispatch" && /^pointer(rawupdate|move|up)$/.test(e.args?.data?.type)))));
       await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline",
         transferMode:"ReportEvents"});
     }
@@ -176,6 +177,9 @@ async function main() {
         }
       }).observe(document.body,{childList:true,subtree:true});
     },Boolean(trace));
+    const scheduler=process.env.FLOORPLAN_SCHED==="1"
+      ? await require("./scheduling.cjs").scheduler(browser) : null;
+    const scheduling=scheduler && {roles:scheduler.roles,dispatch:[],endToEnd:[]};
     const pattern=large?[0,0,1,1,0,1]:[0,1];
     const count=Number(process.env.FLOORPLAN_DRAGS || pattern.length);
     assert.ok(Number.isSafeInteger(count) && count>0 && count<=10000);
@@ -190,6 +194,7 @@ async function main() {
       await page.mouse.move(cx,cy);
       await page.keyboard.down("Shift");
       await page.mouse.down();
+      const before=scheduler?.sample();
       const begin=performance.now();
       await page.mouse.move(cx+16+(step%12),cy);
       const moved=performance.now();
@@ -197,6 +202,7 @@ async function main() {
       const up=performance.now();
       await page.keyboard.up("Shift");
       const released=performance.now();
+      const dispatched=scheduler?.sample();
       await ready();
       const observed=performance.now();
       const detail=frameDetail?await page.evaluate(()=>new Promise(done=>{
@@ -207,6 +213,11 @@ async function main() {
         });
       })):await paint();
       const end=performance.now();
+      if(scheduler) {
+        const finished=scheduler.sample();
+        scheduling.dispatch.push(scheduler.diff(before,dispatched));
+        scheduling.endToEnd.push(scheduler.diff(before,finished));
+      }
       if(frameDetail)frameWaits.push({first:detail[0],second:detail[1],roundTrip:end-observed-detail[0]-detail[1]});
       timings.push(end-begin);
       dispatchMs.push(released-begin);
@@ -226,7 +237,7 @@ async function main() {
       previous=current;
       samples.push({n,last,current});
     }
-    const rendererGcMs=[];
+    const rendererGcMs=[],pointerHandlerMs=[];
     if(trace) {
       const complete=new Promise(resolve=>trace.once("Tracing.tracingComplete",resolve));
       await trace.send("Tracing.end");
@@ -235,6 +246,10 @@ async function main() {
       for(let i=0;i<count;i++) {
         const a=marks.get("wire-sample-start-"+i), b=marks.get("wire-sample-end-"+i);
         assert.ok(a && b && b.ts>=a.ts);
+        const dispatch=events.filter(e=>e.pid===a.pid && e.tid===a.tid &&
+          e.name==="EventDispatch" && e.ts+e.dur>a.ts && e.ts<b.ts);
+        pointerHandlerMs.push(dispatch.length ? dispatch.reduce((total,e)=>total+
+          Math.min(e.ts+e.dur,b.ts)-Math.max(e.ts,a.ts),0)/1000 : null);
         const gc=events.filter(e=>e.pid===a.pid && e.tid===a.tid &&
           /^(MinorGC|MajorGC)$/.test(e.name) && e.dur>0);
         rendererGcMs.push(gc.reduce((total,e)=>total+
@@ -278,7 +293,7 @@ async function main() {
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
