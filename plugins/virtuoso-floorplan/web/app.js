@@ -740,7 +740,11 @@
   async function readPreview(response) {
     const summary=response.headers.get("X-Floorplan-Preview");
     if(summary) {
-      response.arrayBuffer().catch(()=>{});
+      // Keep the complete evidence available to browser tooling. Stream
+      // large reports without assembling another contiguous JS buffer.
+      if(response.body && Number(response.headers.get("Content-Length"))>65536)
+        response.body.pipeTo(new WritableStream()).catch(()=>{});
+      else response.arrayBuffer().catch(()=>{});
       return JSON.parse(summary);
     }
     if(decoder===undefined) {
@@ -790,12 +794,20 @@
         if(!response.ok)throw Error();
         const {token,seq,report}=await readPreview(response);
         p.session={token,base:seq};
-        if(preview!==p || p.next)continue;
+        if(preview!==p)continue;
+        if(p.next) {
+          // A burst can return to the exact in-flight position. Use the
+          // freshly checked reply in that case only. A different position
+          // still needs a new audit with the updated token and sequence.
+          if(!coords.every((value,i)=>value===p.next[i]))continue;
+          p.next=null;
+        }
         const counts=Object.entries(report.counts).filter(([,n])=>n).map(([k,n])=>k+" "+n);
         const label=document.createElement("span");
         label.style.display="block";
         label.setAttribute("elementtiming","wire-result-"+(++presented));
         label.textContent="只读预览 · "+(report.ok?"通过":"未通过")+" "+counts.join(" · ")+" ×";
+        p.pending=false;
         p.status.replaceChildren(label);
       }
     } catch {
@@ -806,27 +818,38 @@
       }
     } finally {p.busy=false;}
   }
+  function showPending(p) {
+    p.pending=true;
+    p.status.textContent="只读预览 · 检查中…";
+  }
   function moveWire(ev,final=false) {
     const p=preview;
     const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
     const changed=dx!==p.dx || dy!==p.dy;
     if(changed){p.dx=dx;p.dy=dy;}
+    if(final && !changed && p.paint==null)return;
     if(final) {
       // Release must leave the ghost at the final coordinates even if the
       // previous raw sample already queued a transform for the next frame.
       if(p.paint!=null)cancelAnimationFrame(p.paint);
       p.paint=null;
+      if(!changed && p.busy && !p.pending)showPending(p);
       p.ghost.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
     } else if(changed && p.paint==null) {
       p.paint=requestAnimationFrame(()=>{
         p.paint=null;
-        if(preview===p)p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
+        if(preview!==p)return;
+        p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
+        if(p.busy && !p.pending)showPending(p);
       });
     }
     if(!changed)return;
     p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
-    if(!p.busy)p.status.textContent="只读预览 · 检查中…";
+    // Start the request before touching label layout. A fast first
+    // response can replace the hint directly. Never leave an old verdict
+    // visible for changed coordinates, even if the next frame is delayed.
     auditMove(p);
+    if(!p.pending && (final || p.status.firstElementChild))showPending(p);
   }
   svg.addEventListener("pointerdown",ev=>{
     if(ev.button!==0 || drag)return;

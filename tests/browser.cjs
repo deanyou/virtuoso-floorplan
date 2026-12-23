@@ -180,6 +180,28 @@ async function main() {
     const scheduler=process.env.FLOORPLAN_SCHED==="1"
       ? await require("./scheduling.cjs").scheduler(browser) : null;
     const scheduling=scheduler && {roles:scheduler.roles,dispatch:[],endToEnd:[]};
+    // Match the in-page event sequence to driver calls without adding
+    // any protocol round trips inside a timed gesture.
+    const inputDetail=process.env.FLOORPLAN_DIAG_INPUT==="1";
+    if(inputDetail)await page.evaluate(()=>{
+      window.wireInputs=[];
+      let active;
+      document.addEventListener("pointerdown",e=>{
+        if(e.shiftKey && e.target.wireSegment)active={pid:e.pointerId};
+      },true);
+      for(const type of ["pointerrawupdate","pointermove","pointerup"]) {
+        document.addEventListener(type,e=>{
+          if(!active || e.pointerId!==active.pid)return;
+          const now=performance.now();
+          active.start??=now;
+          if(type==="pointermove")active.moveMs??=now-active.start;
+          if(type==="pointerup"){
+            window.wireInputs.push({moveMs:active.moveMs??null,upMs:now-active.start});
+            active=null;
+          }
+        },true);
+      }
+    });
     const pattern=large?[0,0,1,1,0,1]:[0,1];
     const count=Number(process.env.FLOORPLAN_DRAGS || pattern.length);
     assert.ok(Number.isSafeInteger(count) && count>0 && count<=10000);
@@ -278,6 +300,8 @@ async function main() {
     if(large) {
       assert.ok(previous.report.flattenedMetals>=100000);
       assert.ok(await page.locator("#svg [data-wire-layer=M6]").count()>=1024);
+      const wireInputs=inputDetail?await page.evaluate(()=>window.wireInputs):undefined;
+      if(inputDetail)assert.equal(wireInputs.length,count);
       const rawSamples=await page.evaluate(()=>window.rawSamples);
       const presentationMs=await page.evaluate(()=>window.presentations);
       if(process.env.EXPECT_PRESENTATION==="1"){
@@ -293,7 +317,7 @@ async function main() {
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({wireInputs,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
@@ -374,6 +398,70 @@ async function main() {
     await ready();
     await page.locator("#wirePreview").click();
 
+    // A second move invalidates the first verdict immediately. Hold the
+    // binary follow-up through release to make stale-label races visible.
+    await startWire();
+    await page.mouse.move(x+14,y);
+    await ready();
+    await Promise.all(frames.map(f=>f.result));
+    const firstResult=await page.locator("#wirePreview [elementtiming]").getAttribute("elementtiming");
+    // Leave the real POST and its independent Playwright body read intact.
+    // Hold only delivery to the UI, padding with valid JSON whitespace.
+    await page.evaluate(()=>{
+      const original=window.fetch;
+      const gate=new Promise(resolve=>{window.resumeWire=resolve;});
+      window.fetch=async (...args)=>{
+        if(args[0]!=="/api/wire-preview")return original(...args);
+        window.fetch=original;
+        const response=await original(...args);
+        const body=new TextEncoder().encode((await response.text())+" ".repeat(65537));
+        const headers=new Headers(response.headers);
+        headers.set("Content-Length",String(body.length));
+        await gate;
+        const padded=new Response(body,{status:response.status,headers});
+        const pipe=padded.body.pipeTo.bind(padded.body);
+        padded.body.pipeTo=(...params)=>{
+          window.wireDrain=pipe(...params);
+          return window.wireDrain;
+        };
+        return padded;
+      };
+    });
+    const prior=frames.length;
+    try {
+      const request=page.waitForRequest(r=>r.url().endsWith("/api/wire-preview"),{timeout:5000});
+      await page.mouse.move(x+31,y);
+      assert.equal((await request).postDataBuffer().length,56);
+      assert.equal(await page.locator("#wirePreview [elementtiming]").count(),0);
+      assert.match(await page.locator("#wirePreview").textContent(),/检查中/);
+      // While the 31px request is held, move away and return. Its fresh
+      // response must serve the final coordinates without a duplicate POST.
+      await page.mouse.move(x+40,y);
+      await page.mouse.move(x+31,y);
+      await releaseWire();
+      assert.match(await page.locator("#wirePreview").textContent(),/检查中/);
+    } finally {await page.evaluate(()=>window.resumeWire());}
+    await ready();
+    assert.ok(await page.evaluate(async ()=>{
+      if(!window.wireDrain)return false;
+      await window.wireDrain;
+      return true;
+    }));
+    await paint();
+    assert.equal(frames.length,prior+1);
+    const lastFrame=frames.at(-1);
+    const streamed=await lastFrame.result;
+    checkSummary(lastFrame,streamed);
+    assert.equal(streamed.seq,2);
+    const expectedPlan=JSON.parse(saved.slice(saved.indexOf("{"),saved.lastIndexOf("}")+1));
+    const streamedWire=expectedPlan.masters["demo/receiver"].wires[frames[prior-1].edit.index];
+    streamedWire.splice(2,4,...lastFrame.edit.coords);
+    fs.writeFileSync(path.join(copy,"dist/routing-plan.js"),"globalThis.ROUTING_PLAN="+JSON.stringify(expectedPlan)+";");
+    assert.deepEqual(streamed.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
+    assert.notEqual(await page.locator("#wirePreview [elementtiming]").getAttribute("elementtiming"),firstResult);
+    await page.locator("#wirePreview").click();
+
+    await Promise.all(frames.map(f=>f.result));
     let unblock;
     const blocked=new Promise(resolve=>{unblock=resolve;});
     await page.route("**/api/wire-preview",async route=>{
@@ -386,6 +474,7 @@ async function main() {
       await page.mouse.move(x+17,y);
       await releaseWire();
       await intercepted;
+      assert.match(await page.locator("#wirePreview").textContent(),/检查中/);
       await page.locator("#wirePreview").click();
       await startWire();
       await page.mouse.move(x+23,y);
@@ -401,6 +490,7 @@ async function main() {
       assert.equal(await page.locator("#wireOverlay").count(),0);
       assert.equal(fs.readFileSync(file,"utf8"),saved);
     } finally {unblock();}
+    await Promise.all(frames.map(f=>f.result));
     await page.goto("about:blank");
 
     // 1. Open input_pair with multi-finger selection & schematic sync

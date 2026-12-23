@@ -757,3 +757,125 @@ main and compositor threads accumulated 7.67 and 4.05 ms runnable wait
 in that window. These overlapping counts explain only part of the wall
 time. The difference between traced and untraced dispatch tails makes
 it especially important to keep the diagnostic runs separate.
+
+### Input delivery and preview status
+
+The first move starts the audit
+before writing a pending label. If the result arrives before the next
+paint or release, the initial hint can be replaced directly. A new edit
+always clears a previously displayed verdict in the input task. Releasing
+an already painted, unchanged position skips a duplicate transform.
+
+To correlate the driver's mouse call with browser event delivery, add
+`FLOORPLAN_DIAG_INPUT=1` to the separate diagnostic invocation above.
+For this benchmark's single-move drags, `wireInputs[i].moveMs` records
+the first pointermove relative to the first delivered raw or ordinary
+move. `upMs` records pointerup relative to that same origin. A missing
+move is null. The driver-side `moveMs[i]` includes the protocol round trip.
+The two intervals overlap and should not be added. There is no extra
+driver request inside the timed input sequence. Scored runs use neither
+the extra capture listeners nor scheduler or trace observers.
+
+The full audit reply remains available for independent comparison.
+When the bridge supplies the summary header, the UI drains replies over
+64 KiB through a stream without making a contiguous ArrayBuffer of the
+whole report. Smaller replies retain their existing path. A trial using
+Blob consumption failed the browser evidence check and was discarded.
+A repeated position can reuse only the outstanding reply for that exact
+position within the active drag. A later edit after completion still
+makes a new request. The test holds a real follow-up request, moves
+away and back, then supplies the original JSON padded with whitespace
+to exercise streaming and checks its report against a full audit.
+
+#### Linux replay from 8a491008
+
+The original timer spans Playwright movement through mouse and key
+release, result detection and two animation frames. Each variant ran
+five fresh sessions of 200 warm drags on the demo plus 100,000 synthetic
+wires with the same Rust executable and Chrome for Testing headless
+shell 151.0.7922.34. The baseline and first implementation alternated
+order by round. Two further groups followed, first with streaming and
+duplicate suppression, then with normal request priority and default
+mouse handling restored. The scored workload has one move per gesture, so it
+does not measure burst deduplication. Separate diagnostics enable
+input, frame, scheduler, GC and Node profiling.
+
+The first trial suppressed compatibility mouse events and set high
+fetch priority. Adding streaming and duplicate suppression in the
+second trial preserved those settings. The first trial reduced the
+number of slow drags, but had the worst maximum of the first three
+groups. The second trial improved two-frame P99 but had a worse input
+dispatch tail than the baseline. Both trials are included below.
+
+| Metric in ms | 8a491008 | First trial | Second trial |
+|---|---:|---:|---:|
+| E2E P50 | 46.49 | 47.47 | 47.37 |
+| E2E P95 | 61.43 | 49.53 | 55.00 |
+| E2E P99 | 80.52 | 78.52 | 83.01 |
+| E2E maximum | 123.26 | 148.15 | 130.32 |
+| At most 50 ms | 917/1000 | 954/1000 | 938/1000 |
+| Input dispatch P99 | 31.81 | 34.25 | 39.77 |
+| Two-frame wait P99 | 47.93 | 40.42 | 35.24 |
+| Presentation P99 | 44.80 | 51.80 | 50.50 |
+
+The baseline's longest drag (123.26 ms) spent 102.63 ms in dispatch.
+The first trial's longest drag (148.15 ms) included 58.48 ms server
+work and 65.57 ms label wait after dispatch. The second trial's longest
+drag (130.32 ms) had 3.50 ms server work with 63.58 ms in dispatch.
+Server work overlaps other stages. No sample was dropped.
+
+The final revision retains immediate audit dispatch, skips redundant
+release transforms, drains large reports as streams and coalesces
+matching outstanding edits. It restores the browser's normal mouse
+behavior and fetch priority. All 4,000 scored warm reports across
+the four groups matched independent full audits, cached per exact
+edit (12 distinct edits per session). All original plan bytes matched.
+
+| Metric | Baseline | Final |
+|---|---:|---:|
+| E2E P50 ms | 46.49 | 46.52 |
+| E2E P95 ms | 61.43 | 51.57 |
+| E2E P99 ms | 80.52 | 83.58 |
+| Maximum ms | 123.26 | 133.83 |
+| At most 50 ms | 917/1000 | 945/1000 |
+| Input dispatch P99 ms | 31.81 | 34.77 |
+| Two-frame wait P99 ms | 47.93 | 43.14 |
+| Label detection P99 ms | 13.02 | 10.88 |
+| Browser presentation P99 ms | 44.80 | 61.00 |
+
+Nearest-rank E2E P99 by session, in ms:
+
+| Variant | 1 | 2 | 3 | 4 | 5 |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 80.52 | 64.11 | 79.34 | 68.50 | 100.20 |
+| First | 64.47 | 72.32 | 78.34 | 112.36 | 71.05 |
+| Second | 64.27 | 54.91 | 83.01 | 113.07 | 98.89 |
+| Final | 58.77 | 83.58 | 107.00 | 129.39 | 63.47 |
+
+The maximum regression and 50 ms P99 goal remain unresolved. The
+longest final drag spent 75.20 ms in dispatch, 8.76 ms waiting for
+the label and 49.87 ms waiting for frames. Another took 130.94 ms,
+with 120.58 ms in dispatch and 3.62 ms server time. The latter
+presented in 119 ms according to Chromium, so the stalls can also
+affect visible feedback. These sequential groups are subject to
+host variability. They do not demonstrate an overall tail speedup.
+
+In separate 200-drag diagnostics per variant, the longest final
+sample took 112.49 ms. Its pointermove arrived 12.10 ms after the
+first input, while pointerup arrived 57.00 ms after that same origin.
+The driver move call took 52.28 ms and server work took 4.26 ms.
+The interval includes input acknowledgement and driver scheduling.
+It cannot be attributed to a single browser thread from this data.
+The final diagnostic second frame gap had a 16.60 ms median and
+19.30 ms P99. None of the traced samples enter the scored table.
+
+The default-mode test initially exposed an intermittent CDP body-read
+failure when a synthetic response was fulfilled through request
+interception. The final regression lets the real POST and independent
+Playwright evidence read finish normally, delaying only delivery to
+the UI and checking completion of the padded stream. This test runs
+outside the scored workload. Locked Rust build and all-targets tests
+(3 passed), pytest (45 in each mode, including Node cache/preview),
+native and default Chromium, three extra default browser repeats,
+local Linux Router/Verify, workspace and HTTP benchmarks passed.
+No physical display or live Cadence validation.
