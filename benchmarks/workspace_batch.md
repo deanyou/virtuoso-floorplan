@@ -1026,3 +1026,166 @@ passed twelve warm edit comparisons (median 19.56 ms, max 29.58 ms).
 Its first launch was blocked by an already-existing demo directory;
 rerunning with a new child directory completed normally. These are
 local Linux tests, not live VCLI/OA/Windows validation.
+
+### Cross-frame and driver-clock investigation
+
+#### Rejected persistent-surface trial (baseline 7747b5b)
+
+Hypothesis: recreating the clipped wire ghost and fixed verdict button on
+every drag contributes to compositor setup across frames. The trial reused
+the two surfaces, reset the ghost transform on each gesture, kept the idle
+ghost transparent and the inactive status inert, and still used a distinct
+Element Timing label per verdict. The browser regressions checked surface
+identity, focus, no-move release, loss of capture and stale-response
+isolation. No change was made to the original scored timer.
+
+Five fresh 200-drag sessions per revision alternated AB, BA, AB, BA, AB on the
+same Linux host, using the same locked Rust release binary and Chrome for
+Testing headless shell 151.0.7922.34. The fixture was the demo plus 100,000
+synthetic wires, with 1,034 visible rectangles; each session checked its
+12 unique edits against an independent full audit after the warm loop.
+All 2,000 scored reports and their summary headers matched, and original
+plan bytes were unchanged. All samples, including stalls, are retained.
+
+This host/session exhibited substantial scheduling variability: the
+unchanged baseline's median was 62.38 ms, rather than the preceding run's
+45.93 ms. The paired comparison below is within this run only. Two small
+diagnostic/gate unit-test checks were executed during the early matrix;
+they were not part of the measured workload and the host was not
+dedicated. Interpret the tail values as observed distributions, not
+controlled real-time bounds.
+
+| Pooled metric in ms | Baseline | Persistent surfaces (trial) |
+|---|---:|---:|
+| E2E P50 | 62.378 | 63.331 |
+| E2E P95 | 123.761 | 142.430 |
+| E2E P99 | 342.426 | 358.912 |
+| E2E P99.9 | 683.327 | 606.785 |
+| E2E maximum | 811.949 | 700.276 |
+| At most 50 ms | 182/1000 | 199/1000 |
+| Input dispatch P99 | 266.344 | 228.138 |
+| Driver move P99 | 103.307 | 145.727 |
+| Two-frame wait P99 | 93.520 | 101.881 |
+| Browser presentation P99 | 133.200 | 174.500 |
+| Server timing P99 | 38.638 | 43.353 |
+
+Nearest-rank E2E P99 / maximum per session (ms):
+
+| Round | Baseline | Trial |
+|---:|---:|---:|
+| 1 | 135.464 / 153.312 | 234.506 / 480.941 |
+| 2 | 321.490 / 383.515 | 247.864 / 294.242 |
+| 3 | 338.819 / 811.949 | 412.641 / 578.575 |
+| 4 | 358.814 / 442.367 | 305.282 / 408.445 |
+| 5 | 362.525 / 462.790 | 522.680 / 700.276 |
+
+The candidate maximum and P99.9 improved but pooled P99 worsened by 4.81%,
+and presentation P99 worsened. Three of five candidate P99 values were
+higher. The automatic gate fails both the absolute 50 ms target and relative
+P99. **The product change is rejected and not active in the final PR
+revision.** To reproduce the trial against the same baseline product
+source, apply
+[persistent-preview-surface.patch](experiments/persistent-preview-surface.patch)
+with `git apply` in a clean checkout (the patch is not loaded by the app).
+The complete unrounded scored/diagnostic arrays are preserved in
+[chromium-frame-replay.json](results/chromium-frame-replay.json).
+The measured baseline is the retained production implementation; the
+trial numbers must not be reported as a shipped speedup.
+
+#### Optional frame and driver trace
+
+The scored harness still invokes the same Playwright mouse movement,
+mouse/key release, verdict wait and two nested animation frames. Additional
+trace markers are enabled only in separate diagnostics:
+
+```sh
+FLOORPLAN_BROWSER_100K=1 FLOORPLAN_DRAGS=100 EXPECT_PRESENTATION=1 \
+  FLOORPLAN_TRACE_FRAME=1 FLOORPLAN_TRACE_ACK=1 \
+  FLOORPLAN_INDEX_FILE="$scratch/frame-index" node tests/browser.cjs > "$scratch/frame.json"
+```
+
+`frameTrace` pairs request, first and second rAF marks on the same renderer
+thread, reports each gap, clips layout/paint and task durations to each
+gap, and unions overlapping task intervals. Compositor marker counts are
+diagnostic events, not completed frames or presentation confirmations.
+Missing/ambiguous marks are null. Set `FLOORPLAN_TRACE_TASKS=1` to include
+more expensive toplevel/main-thread task categories, separately from scored
+runs; missing task categories are represented as null rather than idle time.
+
+`driverClock` brackets six untimed renderer performance marks with the
+Node driver's call and completion timestamps, three before and three
+after the measured loop. Assuming the same monotonic clock rate within a
+single host/session, the intersection bounds the clock offset rather than
+pretending to know an exact synchronization. If the brackets disagree,
+a mark is missing or a chain is inconsistent, the corresponding bounds
+are null. For each matched mouse movement, the trace send/ACK timestamps
+and the existing driver call interval bound the time **before browser
+send** and **after browser ACK**, and compute total time outside ACK
+independently of offset. The before/after intervals include Playwright,
+CDP, scheduling and response overhead; they do not identify a single
+thread or pure IPC cost.
+
+Both separate diagnostics (100 drags per version) matched 100/100 ACK,
+rAF and clock chains. The calibration interval widths were 2.798 ms
+(baseline) and 2.219 ms (trial). The trace recorded Display::DrawAndSwap
+and PipelineReporter markers and renderer layout/paint, but not main task
+slices in these two sessions; we do not infer idle renderer time from
+their absence.
+
+| Diagnostic P99 / maximum (ms) | Baseline | Trial |
+|---|---:|---:|
+| First rAF gap | 15.50 / 17.00 | 15.70 / 18.20 |
+| Second rAF gap | 19.10 / 20.20 | 22.30 / 24.00 |
+| Two-rAF evaluation residual | 17.95 / 51.64 | 22.35 / 25.24 |
+| Send to ACK | 30.58 / 178.83 | 63.38 / 244.53 |
+| Driver time outside ACK | 47.10 / 433.11 | 220.21 / 620.38 |
+
+The baseline's slowest driver move (sample 79) took 458.71 ms; the
+send-to-ACK interval was 25.60 ms. The calibrated post-ACK interval was
+**425.06–427.86 ms**. The trial's slowest move (sample 60) took 637.43 ms
+with only 17.05 ms of send-to-ACK; the post-ACK interval was
+**612.97–615.19 ms**. In the baseline's longest two-frame eval (86.24 ms),
+the actual rAF intervals totalled 34.60 ms and the residual was 51.64 ms.
+The matched renderer layout/paint work was 0.01 ms. This does not prove
+the renderer was otherwise idle; it demonstrates that neither the
+geometry kernel nor actual frame intervals explain all the driver-observed
+tail. The diagnostics are separate from the scored data.
+
+#### Latency gate
+
+```sh
+python benchmarks/drag_latency_gate.py benchmarks/results/chromium-frame-replay.json
+```
+
+The gate checks the original 5x200 fixture metadata and finite nonnegative
+timings, rejects incomplete or invalid sessions, pools all untrimmed samples,
+reports nearest-rank P99/P99.9 and maximum, and checks the 50 ms absolute
+P99 and non-regression against baseline at each of P99, P99.9, and maximum.
+It exits 0 only on pass, 1 on a valid measured failure, and 2 on invalid
+evidence. The current trial returns **1** (absolute P99 and relative P99
+fail). It is deliberately not presented as a green CI gate; the raw data
+remain useful for replay and future measurement on an isolated host.
+
+After rejecting the trial, a separate ten-drag smoke on the retained
+product with `FLOORPLAN_TRACE_TASKS=1` matched 10/10 ACK, rAF and clock
+chains, and captured renderer main-task slices in both gaps for all ten
+samples. The calibration width was 1.077 ms. Its data are included as
+`retainedProductTaskSmoke` in the evidence JSON, not in the scored or
+100-drag diagnostic comparison.
+
+#### Final Linux regression on the retained product
+
+Locked Rust release build and all-target tests (3 passed), pytest with
+and without FLOORPLAN_CORE_BIN (56 passed each, including Node cache and
+preview assertions; one third-party pytest deprecation warning each),
+both full Chromium modes, ten-drag task trace smoke, and local Linux
+Router/Verify preflight/evidence E2E passed. The workspace benchmarks
+passed full-report parity including their deliberate missing-binary
+fallback: 20-job single/batch/cached median 282.10/117.25/38.25 ms;
+edited full/cached median 81.51/36.59 ms. The 100k HTTP benchmark passed
+twelve warm edits (46.48 ms median, 65.06 ms max). These results are also
+slower than the previous environment despite retaining identical product
+code. Do not interpret the cross-session difference as a product change.
+The gate returns measured failure (exit 1, not invalid evidence) on
+both this trial and the previous capture replay. No live Cadence,
+Windows or physical screen validation was performed.

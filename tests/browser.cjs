@@ -120,14 +120,29 @@ async function main() {
     const timings=[],serverMs=[];
     const traceAck=process.env.FLOORPLAN_TRACE_ACK==="1";
     const ackProbe=traceAck?require("./input_ack.cjs"):null;
-    const trace=traceAck || process.env.FLOORPLAN_TRACE_GC==="1"
+    const traceFrame=process.env.FLOORPLAN_TRACE_FRAME==="1";
+    const frameProbe=traceFrame?require("./frame_trace.cjs"):null;
+    const traceTasks=traceFrame&&process.env.FLOORPLAN_TRACE_TASKS==="1";
+    const clockProbe=traceFrame&&traceAck?require("./driver_clock.cjs"):null;
+    const clockMarks=[],driverCalls=[];
+    async function markClock() {
+      if(!clockProbe)return;
+      // Outside timed gestures; do not insert an extra CDP call into the timer.
+      for(let i=0;i<3;i++) {
+        const name="wire-clock-sync-"+clockMarks.length;
+        const before=performance.now();
+        await page.evaluate(name=>performance.mark(name),name);
+        clockMarks.push({name,before,after:performance.now()});
+      }
+    }
+    const trace=traceAck || traceFrame || process.env.FLOORPLAN_TRACE_GC==="1"
       ? await page.context().newCDPSession(page) : null;
     const events=[];
     if(trace) {
       trace.on("Tracing.dataCollected",({value})=>events.push(...value.filter(e=>
-        e.name.startsWith("wire-sample-") || (ackProbe && ackProbe.relevant(e)) || /^(MinorGC|MajorGC)$/.test(e.name) ||
+        e.name.startsWith("wire-sample-") || (ackProbe && ackProbe.relevant(e)) || (frameProbe && frameProbe.relevant(e)) || (clockProbe && clockProbe.relevant(e)) || /^(MinorGC|MajorGC)$/.test(e.name) ||
         (e.name==="EventDispatch" && /^pointer(rawupdate|move|up)$/.test(e.args?.data?.type)))));
-      await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline"+(traceAck?",input,benchmark,latencyInfo,ipc":""),
+      await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline"+(traceAck?",input,benchmark,latencyInfo,ipc":"")+(traceFrame?",cc,viz,benchmark":"")+(traceTasks?",toplevel,disabled-by-default-devtools.timeline":""),
         transferMode:"ReportEvents"});
     }
     // Also track in-page pointer delivery to the next rendering opportunity
@@ -212,8 +227,9 @@ async function main() {
     const count=Number(process.env.FLOORPLAN_DRAGS || pattern.length);
     assert.ok(Number.isSafeInteger(count) && count>0 && count<=10000);
     const samples=[],dispatchMs=[],awaitMs=[],paintMs=[],moveMs=[],releaseMs=[],keyUpMs=[];
-    const frameDetail=process.env.FLOORPLAN_DIAG_FRAMES==="1",frameWaits=[];
+    const frameDetail=traceFrame||process.env.FLOORPLAN_DIAG_FRAMES==="1",frameWaits=[];
     let previous=frame;
+    if(clockProbe)await markClock();
     for(let step=0;step<count;step++) {
       const n=pattern[step%pattern.length];
       await page.locator("#wirePreview").click();
@@ -233,13 +249,19 @@ async function main() {
       const dispatched=scheduler?.sample();
       await ready();
       const observed=performance.now();
-      const detail=frameDetail?await page.evaluate(()=>new Promise(done=>{
+      const detail=frameDetail?await page.evaluate(({index,tracing})=>new Promise(done=>{
         const requested=performance.now();
+        if(tracing)performance.mark("wire-frame-request-"+index);
         requestAnimationFrame(()=>{
           const first=performance.now();
-          requestAnimationFrame(()=>done([first-requested,performance.now()-first]));
+          if(tracing)performance.mark("wire-frame-first-"+index);
+          requestAnimationFrame(()=>{
+            const second=performance.now();
+            if(tracing)performance.mark("wire-frame-second-"+index);
+            done([first-requested,second-first]);
+          });
         });
-      })):await paint();
+      }),{index:step,tracing:traceFrame}):await paint();
       const end=performance.now();
       if(scheduler) {
         const finished=scheduler.sample();
@@ -247,6 +269,7 @@ async function main() {
         scheduling.endToEnd.push(scheduler.diff(before,finished));
       }
       if(frameDetail)frameWaits.push({first:detail[0],second:detail[1],roundTrip:end-observed-detail[0]-detail[1]});
+      if(clockProbe)driverCalls.push({begin,end:moved});
       timings.push(end-begin);
       dispatchMs.push(released-begin);
       moveMs.push(moved-begin);
@@ -266,8 +289,9 @@ async function main() {
       samples.push({n,last,current});
     }
     const rendererGcMs=[],pointerHandlerMs=[];
-    let acknowledgements;
+    let acknowledgements,frameTrace,driverClock;
     if(trace) {
+      await markClock();
       const complete=new Promise(resolve=>trace.once("Tracing.tracingComplete",resolve));
       await trace.send("Tracing.end");
       assert.ok(!(await complete).dataLossOccurred);
@@ -285,8 +309,10 @@ async function main() {
           Math.max(0,Math.min(e.ts+e.dur,b.ts)-Math.max(e.ts,a.ts)),0)/1000);
       }
       if(traceAck) {
-        acknowledgements=ackProbe.analyse(events,count);
+        acknowledgements=ackProbe.analyse(events,count,Boolean(clockProbe));
       }
+      if(traceFrame)frameTrace=frameProbe.analyse(events,count);
+      if(clockProbe)driverClock=clockProbe.analyse(events,clockMarks,driverCalls,acknowledgements.samples);
       await trace.detach();
     }
     // Do not interleave full audits with the continuous input workload.
@@ -327,7 +353,7 @@ async function main() {
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({wireInputs,acknowledgements,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({wireInputs,acknowledgements,frameTrace,driverClock,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;

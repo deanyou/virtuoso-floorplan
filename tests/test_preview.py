@@ -183,3 +183,41 @@ def test_chromium_input_ack_pairing():
       assert.equal(analyse(rows.map(e=>e===move?{...e,dur:400}:e),1).samples[0],null);
       assert.equal(analyse(rows.filter(e=>e.name!=='wire-sample-down-0'),1).samples[0],null);
     """], cwd=ROOT, check=True)
+
+
+def test_frame_trace_intervals():
+    subprocess.run(["node", "-e", """
+      const assert=require('node:assert/strict');
+      const {analyse,busy}=require('./tests/frame_trace.cjs');
+      const e=(name,ts,dur=0,pid=2,tid=3)=>({name,ts,dur,pid,tid,ph:'X'});
+      const mark=(name,ts)=>e('wire-frame-'+name+'-0',ts);
+      const tasks=[e('RunTask',50,100),e('ThreadControllerImpl::RunTask',100,150),e('RunTask',220,100)];
+      assert.deepEqual(busy(tasks,100,300),{busyMs:.2,longestMs:.15});
+      const rows=[mark('request',100),mark('first',200),mark('second',300),...tasks,
+        e('Layout',170,50),e('BeginFrame',150,0,4,5),e('SubmitCompositorFrame',250,0,4,5)];
+      const out=analyse(rows,2);
+      assert.equal(out.matched,1);
+      assert.equal(out.samples[1],null);
+      assert.deepEqual(out.samples[0].first,{gapMs:.1,mainTask:{busyMs:.1,longestMs:.1},
+        layoutPaint:{busyMs:.03,longestMs:.03},markers:{BeginFrame:1,SubmitCompositorFrame:0}});
+      assert.equal(out.samples[0].second.layoutPaint.busyMs,.02);
+      assert.equal(analyse([...rows,mark('first',201)],1).matched,0);
+      assert.equal(analyse([mark('request',100),mark('first',200),mark('second',300)],1).samples[0].first.mainTask,null);
+    """], cwd=ROOT, check=True)
+
+
+def test_driver_clock_brackets():
+    subprocess.run(["node", "-e", """
+      const assert=require('node:assert/strict');
+      const {calibrate,analyse}=require('./tests/driver_clock.cjs');
+      const probes=[{name:'a',before:10,after:12},{name:'b',before:100,after:101}];
+      const events=[{name:'a',ts:1011000},{name:'b',ts:1100500}];
+      assert.deepEqual(calibrate(events,probes),{lo:999.5,hi:1000.5,matched:2});
+      const a=analyse(events,probes,[{begin:200,end:215}],[{sendUs:1203000,ackUs:1212000}]);
+      assert.deepEqual(a.samples[0],{beforeSendMs:[2.5,3.5],afterAckMs:[2.5,3.5],outsideAckMs:6});
+      assert.equal(a.calibration.widthMs,1);
+      assert.equal(analyse(events,probes,[{begin:200,end:205}],[{sendUs:1203000,ackUs:1212000}]).matched,0);
+      assert.equal(calibrate([...events,events[0]],probes),null);
+      assert.equal(calibrate([events[0],{...events[1],ts:1105000}],probes),null);
+      assert.equal(calibrate(events.slice(0,1),probes),null);
+    """], cwd=ROOT, check=True)

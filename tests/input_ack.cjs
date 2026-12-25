@@ -23,7 +23,7 @@ function lowerBound(rows,t) {
 const range=(rows,from,to)=>rows.slice(lowerBound(rows,from),lowerBound(rows,to));
 const one=rows=>rows.length===1?rows[0]:null;
 const sameThread=(a,b)=>a.pid===b.pid && a.tid===b.tid;
-function analyse(events,count) {
+function analyse(events,count,includeTimestamps=false) {
   const rows=events.filter(e=>Number.isFinite(e.ts)).sort((a,b)=>a.ts-b.ts);
   const namesAt=new Map();
   for(const e of rows) {
@@ -59,7 +59,7 @@ function analyse(events,count) {
       .filter(e=>sameThread(e,start)));
     if(!move || !Number.isFinite(move.dur) || move.dur<0 || move.ts+move.dur>ack.ts)return null;
     const ms=t=>t/1000, finish=move.ts+move.dur;
-    return {ackMs:ms(ack.ts-send.ts),deliveryMs:ms(receive.ts-send.ts),
+    return {...(includeTimestamps?{sendUs:send.ts,ackUs:ack.ts}:{}),ackMs:ms(ack.ts-send.ts),deliveryMs:ms(receive.ts-send.ts),
       alignedWaitMs:ms(move.ts-receive.ts),handlerMs:ms(move.dur),
       returnMs:ms(ack.ts-finish),boundaryEvents:range(boundaries,move.ts,finish)
         .filter(e=>sameThread(e,move) && boundary.has(e.args?.data?.type)).length};
