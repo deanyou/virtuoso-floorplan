@@ -2,11 +2,15 @@
 floorplan, routing, reverse_import, and generate_oa (with optional independent review).
 """
 import argparse
+import hashlib
+import struct
 import json
 import math
 import os
 import re
 import sqlite3
+import subprocess
+import threading
 import sys
 import time
 import uuid
@@ -227,11 +231,158 @@ class Store:
         return self.public(ident)
 
 
+def preview_environment():
+    env = os.environ.copy()
+    if "FLOORPLAN_INDEX_FILE" not in env:
+        try:
+            directory = Path.home() / ".cache" / "virtuoso-floorplan"
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            slot = hashlib.sha256(os.fsencode(HERE)).hexdigest()
+            env["FLOORPLAN_INDEX_FILE"] = str(directory / (slot + ".idx"))
+        except (OSError, RuntimeError):
+            pass
+    return env
+
+
+def decode_preview(data, mime):
+    if mime != "application/octet-stream":
+        return json.loads(data)
+    require(len(data) == 56 and data[:4] == b"FPD1", "invalid preview delta")
+    token, base, *coords = struct.unpack_from("<16sI4d", data, 4)
+    require(all(map(math.isfinite, coords)), "nonfinite preview delta")
+    return dict(token=token.hex(), base=base, coords=coords)
+
+
+class WirePreview:
+    """One isolated drag per bridge. A new drag supersedes the previous token."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.clock = threading.Condition()
+        self.deadline = None
+
+    def close(self):
+        with self.clock:
+            self.deadline = None
+            self.clock.notify_all()
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc = None
+
+    def arm(self, seconds):
+        with self.clock:
+            self.deadline = time.monotonic() + seconds
+            self.clock.notify_all()
+
+    def watchdog(self, proc):
+        # One timer thread per worker. The request lock may be blocked in
+        # readline, so interrupt the child before acquiring that lock.
+        with self.clock:
+            while self.proc is proc and self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    break
+                self.clock.wait(remaining)
+            else:
+                return
+        with self.lock:
+            if self.proc is proc:
+                self.close()
+
+    def prewarm(self):
+        try:
+            self.run({"warm": True})
+        except ValueError:
+            pass  # The first explicit edit can retry after a failed start.
+
+    def exchange(self, coords, expected=None):
+        edit = dict(base=self.version, fingerprint=self.fingerprint,
+                    index=self.index, coords=coords)
+        if expected is not None:
+            edit["expected"] = expected
+        self.proc.stdin.write(json.dumps(edit, allow_nan=False).encode() + b"\n")
+        self.proc.stdin.flush()
+        frame = json.loads(self.proc.stdout.readline())
+        self.version += 1
+        require(frame["seq"] == self.version and frame["fingerprint"] == self.fingerprint,
+                "stale preview")
+        return frame
+
+    def run(self, req):
+        require(isinstance(req, dict), "invalid preview")
+        with self.lock:
+            warm = req == {"warm": True}
+            start = "token" not in req
+            if not start:
+                require(self.proc and self.token and req["token"] == self.token and
+                        req.get("base") == self.seq, "preview expired")
+            try:
+                if self.proc and self.proc.poll() is not None:
+                    self.close()
+                    require(start, "preview expired")
+                cold = self.proc is None
+                if cold:
+                    self.version = self.seq = 0
+                    self.index = self.token = None
+                    self.proc = subprocess.Popen(
+                        ["node", str(Path(__file__).with_name("check_routing.js")), str(HERE), "--preview-edits", "-"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=preview_environment())
+                proc = self.proc
+                self.arm(15)
+                if cold:
+                    threading.Thread(target=self.watchdog, args=(proc,), daemon=True).start()
+                if cold:
+                    initial = json.loads(proc.stdout.readline())
+                    self.master = initial["report"]["root"]
+                    self.fingerprint = initial["fingerprint"]
+                    self.index_hit = initial.get("indexHit", False)
+                if not warm:
+                    expected = None
+                    if start:
+                        require(req["master"] == self.master, "wrong master")
+                        # Node applies each preview to the disk baseline.
+                        # Switching targets requires no intermediate undo RPC.
+                        expected = req["expected"]
+                        require(isinstance(expected, list), "invalid selection")
+                        self.index = req["index"]
+                        self.seq = 0
+                        self.token = uuid.uuid4().hex
+                    frame = self.exchange(req["coords"], expected)
+                    self.seq += 1
+                self.arm(30)
+                if warm:
+                    return {"ready": True}
+                result = dict(indexHit=self.index_hit, reused=not cold, token=self.token, seq=self.seq, report=frame["report"])
+                if "profile" in frame:
+                    result["profile"] = frame["profile"]
+                return result
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                self.close()
+                raise ValueError("preview failed or workspace changed") from exc
+
+
 class Handler(SimpleHTTPRequestHandler):
-    def reply_json(self, status, data):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 30
+
+    def reply_json(self, status, data, preview=False):
         payload = json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        if preview and "report" in data:
+            self.send_header("Server-Timing", f"audit;dur={self.audit_ms:.3f}")
+            # Let the UI paint the counts without waiting for all findings.
+            report = data["report"]
+            summary = dict(token=data["token"], seq=data["seq"],
+                           report=dict(ok=report["ok"], counts=report["counts"]))
+            self.send_header("X-Floorplan-Preview", json.dumps(summary, separators=(",", ":")))
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -273,9 +424,29 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        # Do not reuse a socket with an unread or ambiguously framed body.
+        reusable = not self.close_connection
+        self.close_connection = True
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            self.send_error(400, "expected a single Content-Length")
+            return
         origin = self.headers.get("Origin")
         if not self.valid_host() or (origin and origin != "http://" + self.headers["Host"]) or self.headers.get("X-Floorplan") != "1":
             return self.reply_json(403, {"error": "same-origin request required"})
+        if urlsplit(self.path).path == "/api/wire-preview":
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                require(0 < size <= 8192, "invalid preview length")
+                payload = self.rfile.read(size)
+                require(len(payload) == size, "incomplete preview")
+                request = decode_preview(payload, self.headers.get_content_type())
+                started = time.perf_counter()
+                result = self.server.preview.run(request)
+                self.audit_ms = (time.perf_counter() - started) * 1000
+                self.close_connection = not reusable
+                return self.reply_json(200, result, preview=True)
+            except (ValueError, TypeError) as exc:
+                return self.reply_json(400, {"error": str(exc)})
         return self.api(urlsplit(self.path).path, True)
 
     def api(self, path, post):
@@ -333,12 +504,20 @@ def main():
         port = args.port if args.port is not None else (int(port_file.read_text()) if port_file.exists() else 0)
         with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
             server.database = args.db
+            server.preview = WirePreview()
+            plan = HERE / "dist/routing-plan.js"
+            if plan.is_file() and plan.stat().st_size >= 1_000_000:
+                threading.Thread(target=server.preview.prewarm, daemon=True).start()
             print(f"Virtuoso Floorplan http://127.0.0.1:{server.server_port}/", flush=True)
             port_file.write_text(str(server.server_port))
             if args.open:
                 import webbrowser
                 webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
-            server.serve_forever()
+            try:
+                server.serve_forever()
+            finally:
+                with server.preview.lock:
+                    server.preview.close()
         return
     store = Store(args.db)
     try:

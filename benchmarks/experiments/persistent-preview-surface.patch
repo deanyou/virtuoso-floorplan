@@ -1,0 +1,77 @@
+diff --git a/plugins/virtuoso-floorplan/web/app.js b/plugins/virtuoso-floorplan/web/app.js
+index d62fd41..56738d7 100644
+--- a/plugins/virtuoso-floorplan/web/app.js
++++ b/plugins/virtuoso-floorplan/web/app.js
+@@ -716,15 +716,41 @@
+     el("title",{},target,net+" · "+layer+" ("+role+") · 宽 "+fmt(width,2)+" µm"+
+       (current===root?" · Shift 拖动只读预览":""));
+   });
+-  let preview=null, presented=0;
++  let preview=null, presented=0, previewSurface;
++  // Keep the clipped ghost and fixed status layers attached across gestures.
++  // Only the active preview owns the IDs and interactive status. Inactive
++  // surfaces are transparent and cannot receive focus or pointer events.
++  function wireSurface() {
++    if(previewSurface)return previewSurface;
++    const overlay=document.createElement("div");
++    overlay.setAttribute("aria-hidden","true");
++    overlay.style.cssText="position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:strict";
++    const ghost=document.createElement("div");
++    ghost.style.cssText="position:absolute;will-change:transform,opacity;outline:1px dashed white;opacity:0";
++    overlay.append(ghost);
++    svg.after(overlay);
++    const status=document.createElement("button");
++    status.type="button";
++    status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px;contain:layout paint;will-change:opacity;opacity:0;pointer-events:none";
++    status.inert=true;
++    status.onclick=clearPreview;
++    document.body.append(status);
++    return previewSurface={overlay,ghost,status};
++  }
+   function clearPreview() {
+     if(!preview)return;
+     const p=preview;
+     preview=null;
+     if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
+     if(p.paint!=null)cancelAnimationFrame(p.paint);
+-    p.overlay.remove();
+-    p.status.remove();
++    p.overlay.removeAttribute("id");
++    p.ghost.style.opacity="0";
++    p.status.removeAttribute("id");
++    p.status.inert=true;
++    p.status.style.pointerEvents="none";
++    p.status.style.opacity="0";
++    if(document.activeElement===p.status)p.status.blur();
++    p.status.textContent="";
+   }
+   // Share one decoder across drags. Transfer bytes instead of cloning
+   // potentially large findings arrays onto the UI thread.
+@@ -859,22 +885,17 @@
+     ev.stopImmediatePropagation();
+     // Wire rectangles already use CSS pixels. Clip the composited ghost
+     // independently so a drag never changes the dense SVG subtree.
+-    const overlay=document.createElement("div");
++    const {overlay,ghost,status}=wireSurface();
+     overlay.id="wireOverlay";
+-    overlay.style.cssText="position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:strict";
+-    const ghost=document.createElement("div");
+-    ghost.style.cssText="position:absolute;will-change:transform;outline:1px dashed white";
++    ghost.style.transform="translate3d(0px,0px,0)";
+     for(const [attr,key] of [["x","left"],["y","top"],["width","width"],["height","height"]])
+       ghost.style[key]=ev.target.getAttribute(attr)+"px";
+     ghost.style.backgroundColor=ev.target.getAttribute("fill")||metalStyle(seg[0]).color;
+     ghost.style.opacity=".65";
+-    overlay.append(ghost);
+-    svg.after(overlay);
+-    const status=document.createElement("button");
+     status.id="wirePreview";
+-    status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px";
+-    status.onclick=clearPreview;
+-    document.body.append(status);
++    status.inert=false;
++    status.style.pointerEvents="auto";
++    status.style.opacity="1";
+     preview={pid:ev.pointerId,wire:ev.target,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,overlay,ghost,status,
+       dx:0,dy:0,session:{master:root.master,index:ev.target.wireIndex,expected:seg}};
+     // Preserve the original target during capture: transferring capture to

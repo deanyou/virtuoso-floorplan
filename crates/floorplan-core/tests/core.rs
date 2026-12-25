@@ -1,0 +1,3 @@
+use floorplan_core::*;
+#[test] fn orientations_are_deterministic(){let s=Size{width:10.0,height:4.0};assert_eq!(transform_point(Point{x:2.0,y:1.0},s,Orientation::R90),Point{x:3.0,y:2.0});assert_eq!(transform_point(Point{x:2.0,y:1.0},s,Orientation::R180),Point{x:8.0,y:3.0});}
+#[test] fn metrics_and_hash_are_stable(){let p=Plan{schema:"layout-plan-v1".into(),instances:vec![Instance{name:"b".into(),bbox:Rect{x:2.0,y:0.0,width:2.0,height:2.0},orientation:Orientation::R0},Instance{name:"a".into(),bbox:Rect{x:0.0,y:0.0,width:3.0,height:2.0},orientation:Orientation::R0}],nets:vec![Net{name:"n".into(),points:vec![Point{x:0.0,y:0.0},Point{x:4.0,y:3.0}]}]};let m=metrics(&p);assert_eq!(m.overlap_area,2.0);assert_eq!(m.hpwl,7.0);assert_eq!(canonical_hash(&p),canonical_hash(&p));}

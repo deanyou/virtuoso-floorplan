@@ -37,18 +37,36 @@
     if(custom)return {color:custom.color||"#94a3b8",label:custom.label||name};
     return DEFAULT_METALS[name] || {color:"#94a3b8",label:name};
   }
-  function activeLayerOrder(rt) {
-    const seen=new Set();
-    const order=[];
+  // Published wire arrays are replaced on reload. Keep painter order within
+  // each layer and skip whole offscreen runs before creating SVG nodes.
+  const routingCache=new WeakMap();
+  function routingIndex(rt) {
+    const wires=rt.wires||[];
+    const cached=routingCache.get(wires);
+    if(cached && cached.plan===routingPlan)return cached;
+    const layers=new Map();
+    for(let i=0;i<wires.length;i++) {
+      const seg=wires[i],layer=seg[0],x=seg[2],y=seg[3],u=seg[4],v=seg[5],width=seg[6];
+      if(!layers.has(layer))layers.set(layer,[]);
+      const runs=layers.get(layer);
+      let run=runs[runs.length-1];
+      if(!run || run.items.length===128) {
+        run={items:[],left:Infinity,right:-Infinity,top:Infinity,bottom:-Infinity};
+        runs.push(run);
+      }
+      run.items.push(i);
+      run.left=Math.min(run.left,Math.min(x,u)-width/2);
+      run.right=Math.max(run.right,Math.max(x,u)+width/2);
+      run.top=Math.min(run.top,Math.min(y,v)-width/2);
+      run.bottom=Math.max(run.bottom,Math.max(y,v)+width/2);
+    }
     const preferred=routingPlan?.layerOrder || Object.keys(DEFAULT_METALS);
-    for(const lyr of preferred) {
-      if((rt.wires||[]).some(w=>w[0]===lyr)){seen.add(lyr);order.push(lyr);}
-    }
-    for(const w of rt.wires||[]) {
-      if(w[0] && !seen.has(w[0])){seen.add(w[0]);order.push(w[0]);}
-    }
-    return order;
+    const order=[...new Set([...preferred,...layers.keys()])].filter(k=>layers.has(k));
+    const index={layers,order,plan:routingPlan};
+    routingCache.set(wires,index);
+    return index;
   }
+  const activeLayerOrder=rt=>routingIndex(rt).order;
   const currentRouting=()=>routingPlan?.masters?.[current.master] || null;
   function expandBusExpr(expr) {
     const out=[];
@@ -162,35 +180,63 @@
     const activeNet=tracedNet?.name || null;
     const wg=el("g",{"data-routing-layer":"metals"},svg);
     const layerOrder=activeLayerOrder(rt);
-    const byLayer=new Map(layerOrder.map(l=>[l,[]]));
-    for(const w of rt.wires||[]) {
-      if(byLayer.has(w[0]))byLayer.get(w[0]).push(w);
-    }
-    for(const lyr of layerOrder) {
-      if(hiddenLayers.has(lyr))continue;
-      const col=metalStyle(lyr).color;
-      const lg=el("g",{"data-metal":lyr},wg);
-      const list=byLayer.get(lyr);
-      for(let pass=0;pass<2;pass++) {
-        if(pass===1 && !activeNet)break;
-        for(const seg of list) {
-          const [,net,x0,y0,x1,y1,width,role="sig"]=seg;
-          const isHit=activeNet===net;
-          if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
-          const hw=width*0.5;
-          const rx0=Math.min(x0,x1)-hw, ry0=Math.min(y0,y1)-hw;
-          const rw=Math.abs(x1-x0)+width, rh=Math.abs(y1-y0)+width;
-          const [sx,sy]=screen(rx0,ry0);
-          const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
-          if(sx+sw<0 || sy+sh<0 || sx>svg.clientWidth || sy>svg.clientHeight)continue;
-          const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
-          const op=activeNet?(isHit?0.98:0.10):baseOp;
-          const r=el("rect",{x:sx,y:sy,width:sw,height:sh,fill:isHit?"#fff3a1":col,"fill-opacity":op,
-            stroke:isHit?col:"none","stroke-width":isHit?1.2:0,"data-route-net":net,"data-wire-layer":lyr},lg);
-          el("title",{},r,net+" · "+lyr+" ("+role+") · 宽 "+fmt(width,2)+" µm");
+    const byLayer=routingIndex(rt).layers;
+    const vw=svg.clientWidth,vh=svg.clientHeight;
+    // Retain SVG ordering across frames. A redraw detaches the old group.
+    let deadline;
+    function* paintRuns() {
+      for(const lyr of layerOrder) {
+        if(hiddenLayers.has(lyr))continue;
+        const col=metalStyle(lyr).color;
+        const baseOp=lyr==="M5"||lyr==="M6"?0.68:lyr==="M4"?0.78:0.84;
+        const lg=el("g",{"data-metal":lyr,fill:col,"fill-opacity":activeNet ? .10:baseOp,stroke:"none"},wg);
+        const list=byLayer.get(lyr).filter(run=>
+          (run.right-cam.cx)*cam.s+vw/2>=-1.2 && (run.left-cam.cx)*cam.s<=vw/2 &&
+          (run.bottom-cam.cy)*cam.s+vh/2>=-1.2 && (run.top-cam.cy)*cam.s<=vh/2);
+        for(let pass=0;pass<2;pass++) {
+          if(pass===1 && !activeNet)break;
+          for(const run of list) {
+            if(performance.now()>=deadline)yield;
+            for(const index of run.items) {
+              const seg=rt.wires[index];
+              const [,net,x0,y0,x1,y1,width]=seg;
+              const isHit=activeNet===net;
+              if(activeNet && ((pass===0 && isHit) || (pass===1 && !isHit)))continue;
+              const hw=width*0.5;
+              const rx0=Math.min(x0,x1)-hw, ry0=Math.min(y0,y1)-hw;
+              const rw=Math.abs(x1-x0)+width, rh=Math.abs(y1-y0)+width;
+              const sx=(rx0-cam.cx)*cam.s+vw/2, sy=(ry0-cam.cy)*cam.s+vh/2;
+              const sw=Math.max(1.2,rw*cam.s), sh=Math.max(1.2,rh*cam.s);
+              if(sx+sw<0 || sy+sh<0 || sx>vw || sy>vh)continue;
+              const r=document.createElementNS("http://www.w3.org/2000/svg","rect");
+              r.setAttribute("x",sx);
+              r.setAttribute("y",sy);
+              r.setAttribute("width",sw);
+              r.setAttribute("height",sh);
+              r.setAttribute("data-route-net",net);
+              r.setAttribute("data-wire-layer",lyr);
+              if(isHit) {
+                r.setAttribute("fill","#fff3a1");
+                r.setAttribute("fill-opacity",.98);
+                r.setAttribute("stroke",col);
+                r.setAttribute("stroke-width",1.2);
+              }
+              r.wireSegment=seg;
+              r.wireIndex=index;
+              lg.append(r);
+            }
+          }
         }
       }
     }
+    const runs=paintRuns();
+    function paintFrame() {
+      if(!wg.isConnected)return;
+      deadline=performance.now()+6;
+      if(!runs.next().done)requestAnimationFrame(paintFrame);
+      else wg.dataset.complete="1";
+    }
+    paintFrame();
     if(!hiddenLayers.has("VIA") && (cam.s>=1.8 || activeNet) && rt.vias?.length) {
       const vg=el("g",{"data-routing-layer":"vias","pointer-events":"none"},svg);
       for(const v of rt.vias) {
@@ -198,8 +244,8 @@
         const vsz=Number.isFinite(vszRaw)?vszRaw:(vtype==="VIA56"?0.36:0.26);
         const isHit=activeNet===net;
         if(activeNet && !isHit && cam.s<2.8)continue;
-        const [sx,sy]=screen(vx,vy);
-        if(sx<-4 || sy<-4 || sx>svg.clientWidth+4 || sy>svg.clientHeight+4)continue;
+        const sx=(vx-cam.cx)*cam.s+vw/2,sy=(vy-cam.cy)*cam.s+vh/2;
+        if(sx<-4 || sy<-4 || sx>vw+4 || sy>vh+4)continue;
         const s=Math.max(2.0,vsz*cam.s);
         el("rect",{x:sx-s/2,y:sy-s/2,width:s,height:s,fill:isHit?"#fff8b8":"#ffffff",
           "fill-opacity":activeNet?(isHit?0.98:0.14):0.88,stroke:"#0f172a","stroke-width":0.5},vg);
@@ -212,8 +258,8 @@
       const overlaps=(box)=>placed.some(p=>box[0]<p[2] && box[2]>p[0] && box[1]<p[3] && box[3]>p[1]);
       const orderedPorts=[...rt.ports].sort((a,c)=>a.y-c.y || a.x-c.x);
       for(const p of orderedPorts) {
-        const [sx,sy]=screen(p.x,p.y);
-        if(sx<-20 || sy<-20 || sx>svg.clientWidth+20 || sy>svg.clientHeight+20)continue;
+        const sx=(p.x-cam.cx)*cam.s+vw/2,sy=(p.y-cam.cy)*cam.s+vh/2;
+        if(sx<-20 || sy<-20 || sx>vw+20 || sy>vh+20)continue;
         const isHit=activeNet===p.net, dim=activeNet && !isHit;
         const g=el("g",{"data-route-net":p.net,"data-port":p.name},pg);
         el("title",{},g,"Port "+p.name+" ("+p.layer+") · net="+p.net);
@@ -575,6 +621,7 @@
     }
   }
   function draw() {
+    clearPreview();
     schematic.sync(current,chosen,selected,tracedNet);
     $("layoutLocate").disabled=!chosen.size;
     if(!cam)fit();
@@ -661,6 +708,205 @@
     ev.preventDefault();
     if(!ev.repeat)transform(ev.ctrlKey?"vertical":ev.shiftKey?"horizontal":"clockwise");
   },true);
+  // Keep the saved model untouched. Coalesce moves while one audit is in flight.
+  // Build tooltips only for wires the pointer actually reaches.
+  svg.addEventListener("pointerover",({target})=>{
+    if(!target.wireSegment || target.firstChild)return;
+    const [layer,net,,,,,width,role="sig"]=target.wireSegment;
+    el("title",{},target,net+" · "+layer+" ("+role+") · 宽 "+fmt(width,2)+" µm"+
+      (current===root?" · Shift 拖动只读预览":""));
+  });
+  let preview=null, presented=0;
+  function clearPreview() {
+    if(!preview)return;
+    const p=preview;
+    preview=null;
+    if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
+    if(p.paint!=null)cancelAnimationFrame(p.paint);
+    p.overlay.remove();
+    p.status.remove();
+  }
+  // Share one decoder across drags. Transfer bytes instead of cloning
+  // potentially large findings arrays onto the UI thread.
+  let decoder;
+  function previewDecoder() {
+    self.onmessage=({data,ports})=>{
+      try {
+        const {token,seq,report}=JSON.parse(new TextDecoder().decode(data));
+        ports[0].postMessage({token,seq,report:{ok:report.ok,counts:report.counts}});
+      } catch {ports[0].postMessage(null);}
+    };
+  }
+  async function readPreview(response) {
+    const summary=response.headers.get("X-Floorplan-Preview");
+    if(summary) {
+      // Keep the complete evidence available to browser tooling. Stream
+      // large reports without assembling another contiguous JS buffer.
+      if(response.body && Number(response.headers.get("Content-Length"))>65536)
+        response.body.pipeTo(new WritableStream()).catch(()=>{});
+      else response.arrayBuffer().catch(()=>{});
+      return JSON.parse(summary);
+    }
+    if(decoder===undefined) {
+      const url=URL.createObjectURL(new Blob(["("+previewDecoder.toString()+")()"],
+        {type:"text/javascript"}));
+      try {
+        decoder=new Worker(url);
+        decoder.onerror=()=>{decoder?.terminate();decoder=null;};
+      } catch {decoder=null;}
+      finally {URL.revokeObjectURL(url);}
+    }
+    if(!decoder)return response.json();
+    const bytes=await response.arrayBuffer();
+    if(!decoder)return JSON.parse(new TextDecoder().decode(bytes));
+    return new Promise((resolve,reject)=>{
+      const {port1,port2}=new MessageChannel();
+      const timer=setTimeout(()=>{port1.close();reject(Error("preview timeout"));},3000);
+      port1.onmessage=({data})=>{
+        clearTimeout(timer);
+        port1.close();
+        if(data)resolve(data);else reject(Error("invalid preview"));
+      };
+      decoder.postMessage(bytes,[bytes,port2]);
+    });
+  }
+  function previewPayload(session,coords) {
+    if(!session.token || session.base>0xffffffff)return JSON.stringify({...session,coords});
+    const view=new DataView(new ArrayBuffer(56));
+    view.setUint32(0,0x46504431); // FPD1, UUID, sequence, four doubles
+    for(let i=0;i<16;i++)view.setUint8(4+i,parseInt(session.token.slice(i*2,i*2+2),16));
+    view.setUint32(20,session.base,true);
+    coords.forEach((v,i)=>view.setFloat64(24+i*8,v,true));
+    return view.buffer;
+  }
+  async function auditMove(p) {
+    if(p.busy)return;
+    p.busy=true;
+    try {
+      while(preview===p && p.next) {
+        const coords=p.next;
+        p.next=null;
+        const body=previewPayload(p.session,coords);
+        const response=await fetch("/api/wire-preview",{
+          method:"POST",body,headers:{"X-Floorplan":"1",
+            "Content-Type":typeof body==="string"?"application/json":"application/octet-stream"}
+        });
+        if(!response.ok)throw Error();
+        const {token,seq,report}=await readPreview(response);
+        p.session={token,base:seq};
+        if(preview!==p)continue;
+        if(p.next) {
+          // A burst can return to the exact in-flight position. Use the
+          // freshly checked reply in that case only. A different position
+          // still needs a new audit with the updated token and sequence.
+          if(!coords.every((value,i)=>value===p.next[i]))continue;
+          p.next=null;
+        }
+        const counts=Object.entries(report.counts).filter(([,n])=>n).map(([k,n])=>k+" "+n);
+        const label=document.createElement("span");
+        label.style.display="block";
+        label.setAttribute("elementtiming","wire-result-"+(++presented));
+        label.textContent="只读预览 · "+(report.ok?"通过":"未通过")+" "+counts.join(" · ")+" ×";
+        p.pending=false;
+        p.status.replaceChildren(label);
+      }
+    } catch {
+      if(preview===p) {
+        if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
+        p.pid=null;
+        p.status.textContent="预览不可用或已过期，请刷新后重试 ×";
+      }
+    } finally {p.busy=false;}
+  }
+  function showPending(p) {
+    p.pending=true;
+    p.status.textContent="只读预览 · 检查中…";
+  }
+  function moveWire(ev,final=false) {
+    const p=preview;
+    const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
+    const changed=dx!==p.dx || dy!==p.dy;
+    if(changed){p.dx=dx;p.dy=dy;}
+    if(final && !changed && p.paint==null)return;
+    if(final) {
+      // Release must leave the ghost at the final coordinates even if the
+      // previous raw sample already queued a transform for the next frame.
+      if(p.paint!=null)cancelAnimationFrame(p.paint);
+      p.paint=null;
+      if(!changed && p.busy && !p.pending)showPending(p);
+      p.ghost.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
+    } else if(changed && p.paint==null) {
+      p.paint=requestAnimationFrame(()=>{
+        p.paint=null;
+        if(preview!==p)return;
+        p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
+        if(p.busy && !p.pending)showPending(p);
+      });
+    }
+    if(!changed)return;
+    p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
+    // Start the request before touching label layout. A fast first
+    // response can replace the hint directly. Never leave an old verdict
+    // visible for changed coordinates, even if the next frame is delayed.
+    auditMove(p);
+    if(!p.pending && (final || p.status.firstElementChild))showPending(p);
+  }
+  svg.addEventListener("pointerdown",ev=>{
+    if(ev.button!==0 || drag)return;
+    clearPreview();
+    const seg=ev.target.wireSegment;
+    if(!ev.shiftKey || !seg || current!==root)return;
+    ev.stopImmediatePropagation();
+    // Wire rectangles already use CSS pixels. Clip the composited ghost
+    // independently so a drag never changes the dense SVG subtree.
+    const overlay=document.createElement("div");
+    overlay.id="wireOverlay";
+    overlay.style.cssText="position:absolute;inset:0;overflow:hidden;pointer-events:none;contain:strict";
+    const ghost=document.createElement("div");
+    ghost.style.cssText="position:absolute;will-change:transform;outline:1px dashed white";
+    for(const [attr,key] of [["x","left"],["y","top"],["width","width"],["height","height"]])
+      ghost.style[key]=ev.target.getAttribute(attr)+"px";
+    ghost.style.backgroundColor=ev.target.getAttribute("fill")||metalStyle(seg[0]).color;
+    ghost.style.opacity=".65";
+    overlay.append(ghost);
+    svg.after(overlay);
+    const status=document.createElement("button");
+    status.id="wirePreview";
+    status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px";
+    status.onclick=clearPreview;
+    document.body.append(status);
+    preview={pid:ev.pointerId,wire:ev.target,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,overlay,ghost,status,
+      dx:0,dy:0,session:{master:root.master,index:ev.target.wireIndex,expected:seg}};
+    // Preserve the original target during capture: transferring capture to
+    // the SVG produces unnecessary pointer/mouse boundary events before
+    // the first aligned move. All drag listeners still receive bubbling events.
+    preview.wire.setPointerCapture(ev.pointerId);
+    status.textContent="移动导线以预览 · 不保存 ×";
+  });
+  // Raw updates may precede frame-aligned pointermove. Ignore the duplicate
+  // move (and older coalesced coordinates) once a raw sample has arrived.
+  svg.addEventListener("pointerrawupdate",ev=>{
+    if(preview?.pid!==ev.pointerId)return;
+    preview.raw=true;
+    moveWire(ev);
+  },{passive:true});
+  svg.addEventListener("pointermove",ev=>{
+    if(preview?.pid===ev.pointerId && !preview.raw)moveWire(ev);
+  });
+  svg.addEventListener("pointerup",ev=>{
+    if(preview?.pid===ev.pointerId){
+      moveWire(ev,true);
+      preview.pid=null;
+      if(!preview.dx && !preview.dy)clearPreview();
+    }
+  });
+  svg.addEventListener("pointercancel",ev=>{
+    if(preview?.pid===ev.pointerId)clearPreview();
+  });
+  svg.addEventListener("lostpointercapture",ev=>{
+    if(preview?.pid===ev.pointerId && ev.target===preview.wire &&
+       !preview.wire.hasPointerCapture(ev.pointerId))clearPreview();
+  });
   svg.addEventListener("pointerdown",ev=>{
     if(ev.button!==0 || drag)return;
     const routeNet=showRouting ? ev.target.closest("[data-route-net]")?.getAttribute("data-route-net") : null;
@@ -824,6 +1070,9 @@
   $("fit").onclick=()=>{cam=null;draw();};
   $("toggleRouting").onclick=()=>{
     showRouting=!showRouting;
+    if(showRouting && current===root && location.protocol==="http:")
+      fetch("/api/wire-preview",{method:"POST",headers:{"X-Floorplan":"1"},
+        body:JSON.stringify({warm:true})}).catch(()=>{});
     if(!showRouting && message.startsWith("正在高亮网络")) message="";
     draw();
   };

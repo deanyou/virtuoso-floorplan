@@ -24,6 +24,8 @@ function loadWorkspace(workDir) {
     require(file);
   }
   const physFile = path.join(dist, "physical-plan.js");
+  delete globalThis.PHYSICAL_PLAN;
+  delete globalThis.GEMINI_PHYSICAL_PLAN;
   if (fs.existsSync(physFile)) {
     delete require.cache[require.resolve(physFile)];
     require(physFile);
