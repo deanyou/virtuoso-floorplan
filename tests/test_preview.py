@@ -153,3 +153,33 @@ def test_scheduler_samples():
       assert.deepEqual(delta([1,2,3], [2000001,500002,7]),
                        {cpuMs:2,waitMs:0.5,slices:4});
     """], cwd=ROOT, check=True)
+
+
+def test_chromium_input_ack_pairing():
+    subprocess.run(["node", "-e", """
+      const assert = require('node:assert/strict');
+      const {analyse,relevant}=require('./tests/input_ack.cjs');
+      const event=(name,ts,pid,tid,args={},dur=0)=>({name,ts,pid,tid,args,dur});
+      const mark=(name,ts)=>event('wire-sample-'+name+'-0',ts,2,3);
+      const send=event('InputRouterImpl::FilterAndSendWebInputEvent',100,1,1,{type:'MouseMove'});
+      const receiver=event('WidgetInputHandlerImpl::DispatchEvent',200,2,4);
+      const move=event('WidgetBaseInputHandler::OnHandleInputEvent',900,2,3,{event:'MouseMove'},100);
+      const ack=event('InputRouterImpl::MouseEventHandled',1200,1,1,{type:'MouseMove'});
+      const boundary=event('EventDispatch',920,2,3,{data:{type:'pointerout'}},10);
+      const next=event(send.name,1300,1,1,{type:'MouseUp'});
+      const rows=[mark('down',10),send,receiver,mark('start',250),move,boundary,ack,next,mark('end',1400)];
+      const expected={ackMs:1.1,deliveryMs:.1,alignedWaitMs:.7,handlerMs:.1,
+                      returnMs:.2,boundaryEvents:1};
+      assert.deepEqual(analyse([...rows].reverse(),1),{samples:[expected],matched:1,total:1});
+      assert.ok(relevant(boundary));
+      assert.ok(!relevant(mark('start',1)));
+      assert.equal(analyse(rows.filter(e=>e!==ack),1).samples[0],null);
+      assert.equal(analyse(rows.filter(e=>e!==receiver),1).samples[0],null);
+      assert.equal(analyse([...rows,{...send,ts:101}],1).samples[0],null);
+      assert.equal(analyse([...rows,{...receiver,ts:201}],1).samples[0],null);
+      assert.equal(analyse([...rows,{...ack,ts:1201}],1).samples[0],null);
+      assert.equal(analyse(rows.map(e=>e===ack?{...e,tid:7}:e),1).samples[0],null);
+      assert.equal(analyse(rows.map(e=>e===ack?{...e,ts:1400}:e),1).samples[0],null);
+      assert.equal(analyse(rows.map(e=>e===move?{...e,dur:400}:e),1).samples[0],null);
+      assert.equal(analyse(rows.filter(e=>e.name!=='wire-sample-down-0'),1).samples[0],null);
+    """], cwd=ROOT, check=True)

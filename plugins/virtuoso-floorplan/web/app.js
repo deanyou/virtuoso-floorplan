@@ -721,7 +721,7 @@
     if(!preview)return;
     const p=preview;
     preview=null;
-    if(p.pid!==null && svg.hasPointerCapture(p.pid))svg.releasePointerCapture(p.pid);
+    if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
     if(p.paint!=null)cancelAnimationFrame(p.paint);
     p.overlay.remove();
     p.status.remove();
@@ -812,7 +812,7 @@
       }
     } catch {
       if(preview===p) {
-        if(p.pid!==null && svg.hasPointerCapture(p.pid))svg.releasePointerCapture(p.pid);
+        if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
         p.pid=null;
         p.status.textContent="预览不可用或已过期，请刷新后重试 ×";
       }
@@ -875,9 +875,12 @@
     status.style.cssText="position:fixed;bottom:16px;left:15%;max-width:70%;z-index:100;background:#142539;color:white;padding:10px";
     status.onclick=clearPreview;
     document.body.append(status);
-    preview={pid:ev.pointerId,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,overlay,ghost,status,
+    preview={pid:ev.pointerId,wire:ev.target,x:ev.clientX,y:ev.clientY,scale:cam.s,seg,overlay,ghost,status,
       dx:0,dy:0,session:{master:root.master,index:ev.target.wireIndex,expected:seg}};
-    svg.setPointerCapture(ev.pointerId);
+    // Preserve the original target during capture: transferring capture to
+    // the SVG produces unnecessary pointer/mouse boundary events before
+    // the first aligned move. All drag listeners still receive bubbling events.
+    preview.wire.setPointerCapture(ev.pointerId);
     status.textContent="移动导线以预览 · 不保存 ×";
   });
   // Raw updates may precede frame-aligned pointermove. Ignore the duplicate
@@ -901,7 +904,8 @@
     if(preview?.pid===ev.pointerId)clearPreview();
   });
   svg.addEventListener("lostpointercapture",ev=>{
-    if(preview?.pid===ev.pointerId && !svg.hasPointerCapture(ev.pointerId))clearPreview();
+    if(preview?.pid===ev.pointerId && ev.target===preview.wire &&
+       !preview.wire.hasPointerCapture(ev.pointerId))clearPreview();
   });
   svg.addEventListener("pointerdown",ev=>{
     if(ev.button!==0 || drag)return;

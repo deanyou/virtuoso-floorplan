@@ -118,14 +118,16 @@ async function main() {
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
     const timings=[],serverMs=[];
-    const trace=process.env.FLOORPLAN_TRACE_GC==="1"
+    const traceAck=process.env.FLOORPLAN_TRACE_ACK==="1";
+    const ackProbe=traceAck?require("./input_ack.cjs"):null;
+    const trace=traceAck || process.env.FLOORPLAN_TRACE_GC==="1"
       ? await page.context().newCDPSession(page) : null;
     const events=[];
     if(trace) {
       trace.on("Tracing.dataCollected",({value})=>events.push(...value.filter(e=>
-        e.name.startsWith("wire-sample-") || /^(MinorGC|MajorGC)$/.test(e.name) ||
+        e.name.startsWith("wire-sample-") || (ackProbe && ackProbe.relevant(e)) || /^(MinorGC|MajorGC)$/.test(e.name) ||
         (e.name==="EventDispatch" && /^pointer(rawupdate|move|up)$/.test(e.args?.data?.type)))));
-      await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline",
+      await trace.send("Tracing.start",{categories:"blink.user_timing,devtools.timeline"+(traceAck?",input,benchmark,latencyInfo,ipc":""),
         transferMode:"ReportEvents"});
     }
     // Also track in-page pointer delivery to the next rendering opportunity
@@ -151,7 +153,11 @@ async function main() {
       // and ignore a later frame-aligned duplicate of a raw sample.
       let armed=false;
       window.rawSamples=0;
-      document.addEventListener("pointerdown",()=>{armed=true;},true);
+      document.addEventListener("pointerdown",e=>{
+        armed=true;
+        if(tracing && e.shiftKey && e.target.wireSegment)
+          performance.mark("wire-sample-down-"+window.dragSamples.length);
+      },true);
       function capture(e) {
         if(!armed || e.buttons!==1 || !e.shiftKey)return;
         armed=false;
@@ -260,6 +266,7 @@ async function main() {
       samples.push({n,last,current});
     }
     const rendererGcMs=[],pointerHandlerMs=[];
+    let acknowledgements;
     if(trace) {
       const complete=new Promise(resolve=>trace.once("Tracing.tracingComplete",resolve));
       await trace.send("Tracing.end");
@@ -276,6 +283,9 @@ async function main() {
           /^(MinorGC|MajorGC)$/.test(e.name) && e.dur>0);
         rendererGcMs.push(gc.reduce((total,e)=>total+
           Math.max(0,Math.min(e.ts+e.dur,b.ts)-Math.max(e.ts,a.ts)),0)/1000);
+      }
+      if(traceAck) {
+        acknowledgements=ackProbe.analyse(events,count);
       }
       await trace.detach();
     }
@@ -317,7 +327,7 @@ async function main() {
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({wireInputs,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      console.log(JSON.stringify({wireInputs,acknowledgements,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;
@@ -344,24 +354,33 @@ async function main() {
       await page.keyboard.up("Shift");
     }
     await page.evaluate(()=>{
-      document.addEventListener("pointerdown",e=>{window.wirePointer=e.pointerId;},true);
+      document.addEventListener("pointerdown",e=>{
+        window.wirePointer=e.pointerId;
+        window.wireTarget=e.target;
+        window.wireExits=0;
+      },true);
+      document.addEventListener("pointerout",e=>{
+        if(e.target===window.wireTarget && e.pointerId===window.wirePointer)
+          window.wireExits++;
+      },true);
     });
     await startWire();
     const captured=await page.evaluate(()=>{
-      return document.querySelector("#svg").hasPointerCapture(window.wirePointer);
+      return window.wireTarget.hasPointerCapture(window.wirePointer);
     });
     assert.ok(captured);
     await releaseWire(); // no move
     assert.equal(await page.locator("#wirePreview").count(),0);
     assert.equal(await page.locator("#wireOverlay").count(),0);
-    assert.ok(await page.evaluate(()=>!document.querySelector("#svg").hasPointerCapture(window.wirePointer)));
+    assert.ok(await page.evaluate(()=>!window.wireTarget.hasPointerCapture(window.wirePointer)));
     await startWire();
     // Apply pending capture with the first move, then force a lost capture
     // while the button is still down. No new audit may be started afterwards.
     await page.mouse.move(x+4,y);
     await ready();
+    assert.equal(await page.evaluate(()=>window.wireExits),0);
     await page.evaluate(()=>{
-      document.querySelector("#svg").releasePointerCapture(window.wirePointer);
+      window.wireTarget.releasePointerCapture(window.wirePointer);
     });
     await page.mouse.move(x+3,y);
     await releaseWire();

@@ -879,3 +879,150 @@ outside the scored workload. Locked Rust build and all-targets tests
 native and default Chromium, three extra default browser repeats,
 local Linux Router/Verify, workspace and HTTP benchmarks passed.
 No physical display or live Cadence validation.
+
+### Stable capture target and Chromium mouse acknowledgement
+
+The read-only preview now holds capture on the hit wire rather than
+transferring it to the SVG ancestor. Pointer events still bubble to the
+existing SVG delegates. No events are synthesized or suppressed, and
+neither the request protocol nor the ordinary mouse behavior is changed.
+Cleanup releases capture on the same wire; a lost-capture event from a
+different element cannot cancel the active preview. Standard browser
+regressions check fallback movement, no-move release, loss of capture,
+stale replies, and that the original wire receives no boundary exit
+during its captured move.
+
+#### Fresh Linux replay from 5e7fbdd0
+
+The uncommitted scratch checkout from the preceding investigation was
+removed by workspace maintenance. These are **fresh** measurements, not a
+reuse of that run's numbers. Restored the exact remote PR head and
+rebuilt the locked release binary with Rust 1.101.0. Both versions used
+that executable and Chrome for Testing headless shell 151.0.7922.34,
+the same demo plus 100,000 synthetic wires (1,034 visible wire
+rectangles), and a fresh index per session. Five rounds alternated
+baseline/candidate order (AB, BA, AB, BA, AB). Each session contains 200
+warm single-move drags; no samples were removed.
+
+The unchanged end-to-end timer starts before the Playwright mouse
+move and ends after pointer/key release, audited result detection and
+two animation frames. Scored runs have neither CDP tracing nor extra
+scheduler probes. The independent report comparison is performed
+after each timed session. All 2,000 reports and their summary headers
+matched the independent full reference (12 unique edit positions in
+each session), and the original routing-plan bytes remained unchanged.
+
+| Pooled metric in ms | Baseline | Stable capture |
+|---|---:|---:|
+| E2E P50 | 46.063 | 45.926 |
+| E2E P95 | 63.759 | 63.150 |
+| E2E P99 | 97.356 | 95.819 |
+| E2E maximum | 155.731 | 130.881 |
+| At most 50 ms | 837/1000 | 883/1000 |
+| Dispatch P99 | 41.707 | 36.987 |
+| Dispatch maximum | 130.037 | 94.282 |
+| Driver move P99 | 34.888 | 27.156 |
+| Label detection P99 | 19.809 | 16.192 |
+| Two-frame wait P99 | 44.445 | 45.653 |
+| Browser presentation P99 | 64.400 | 56.100 |
+| Browser presentation maximum | 147.500 | 130.000 |
+
+Nearest-rank percentiles and maximum are computed on all 1,000
+samples per variant. Individual session E2E P99 / maximum (ms):
+
+| Round | Baseline | Stable capture |
+|---:|---:|---:|
+| 1 | 69.880 / 151.079 | 68.014 / 110.437 |
+| 2 | 98.609 / 155.731 | 73.455 / 95.074 |
+| 3 | 108.621 / 110.522 | 112.532 / 130.881 |
+| 4 | 74.391 / 145.355 | 81.128 / 113.363 |
+| 5 | 96.384 / 105.194 | 103.678 / 127.514 |
+
+The pooled P99 fell only 1.58% and the maximum fell 15.96%. Three
+rounds had worse candidate P99; the 50 ms goal is **not met**. The
+longest baseline sample (round 2, sample 188) spent 130.04 ms in
+dispatch, including 126.38 ms in the driver move, and 4.70 ms in
+server work. The longest candidate sample (round 3, sample 116)
+spent 19.24 ms in dispatch, 2.52 ms in label detection and 109.12 ms
+waiting for two frames; server work was 4.69 ms. Chromium reported
+130 ms presentation for that sample. Candidate two-frame P99
+slightly regressed. The browser's variable scheduling and frame
+delivery remain important; this is not a hard real-time bound.
+No physical display or live OA/Cadence test is implied.
+
+#### Separate input acknowledgement diagnosis
+
+Opt in to a separate trace with:
+
+```sh
+FLOORPLAN_BROWSER_100K=1 FLOORPLAN_DRAGS=200 EXPECT_PRESENTATION=1 \
+  FLOORPLAN_TRACE_ACK=1 FLOORPLAN_INDEX_FILE="$scratch/ack-index" \
+  node tests/browser.cjs > "$scratch/ack.json"
+```
+
+`acknowledgements.samples` pairs Chromium's
+`InputRouterImpl::FilterAndSendWebInputEvent` (MouseMove), renderer
+`WidgetInputHandlerImpl::DispatchEvent`, aligned
+`WidgetBaseInputHandler::OnHandleInputEvent` (MouseMove), and browser
+`InputRouterImpl::MouseEventHandled` (MouseMove). A renderer pointerdown
+mark and first delivered-input mark delimit the single timed move.
+The router must have one outstanding send, and its ACK must precede
+the next send on its thread. Renderer handler and boundary events are
+matched to the marked renderer thread. The parser uses monotonic trace
+timestamps, not possibly rounded 64-bit trace IDs. Missing, ambiguous
+or nonmonotonic chains are reported as null, not as zero latency. The
+unit test injects missing/duplicate sends, deliveries and ACKs, a wrong
+thread, a late ACK, and an overlapping handler interval.
+
+The interval from browser send to widget delivery includes IPC and
+scheduling; it is not a measurement of pure transport. The interval
+from widget delivery to aligned handler is dominated by renderer/frame
+scheduling. ACK return includes scheduling after the handler. These
+measurements are separate from the Playwright driver's full RPC time.
+
+Both diagnostic sessions matched 200/200 input chains. Boundary
+events dispatched *inside the aligned MouseMove handler* dropped
+from 792 to zero (pointerout, pointerover, mouseout, mouseover).
+Other event types and events outside that interval are not counted.
+
+| Diagnostic metric (ms) | Baseline P50 / P99 / max | Stable capture P50 / P99 / max |
+|---|---:|---:|
+| Send to ACK | 10.779 / 18.538 / 23.213 | 10.549 / 17.793 / 26.591 |
+| Send to widget delivery | 0.044 / 0.448 / 2.266 | 0.044 / 0.340 / 1.252 |
+| Delivery to aligned handler | 10.238 / 15.398 / 22.824 | 9.862 / 17.492 / 18.930 |
+| Handler | 0.238 / 0.795 / 1.323 | 0.227 / 1.249 / 6.429 |
+| Handler end to ACK | 0.080 / 2.584 / 19.846 | 0.085 / 2.230 / 3.483 |
+
+Despite eliminating boundary dispatches, the aligned handler's P99 and
+the maximum ACK latency regressed in the traced session. The candidate
+diagnostic's slowest driver move took 77.64 ms, but its matched
+send-to-ACK interval was only 12.97 ms: the remainder cannot be assigned
+to IPC from these trace points. Optimizing the geometry kernel or
+reducing event-handler time alone is unlikely to guarantee 50 ms.
+Future work should correlate the driver/CDP queue before browser send
+and the frame callback/compositor queue after the verdict, without
+changing the original timer. The diagnostic samples are not included
+in the scored table.
+
+The unrounded per-drag timing arrays from all ten scored sessions,
+and the separate diagnostic timing/ACK samples, are preserved in
+[chromium-capture-replay.json](results/chromium-capture-replay.json)
+so later workspace cleanup cannot remove the measurement evidence.
+The raw Chromium trace itself is not committed.
+
+#### Linux regression
+
+Locked Rust release build and all-target tests (3 passed), Python
+pytest with and without FLOORPLAN_CORE_BIN (46 passed each, including
+Node cache/preview assertions; one third-party pytest deprecation
+warning each), both full Chromium suites repeated on the final
+harness, final three-drag traced smoke (3/3 ACK matches), and local
+Router/Verify preflight/evidence E2E passed. Both workspace scripts
+passed full-report parity, including their intentional missing-binary
+fallback. The 20-job workspace benchmark measured median single /
+batch / cached times of 115.14 / 65.22 / 13.57 ms; the edited workspace
+measured 54.54 / 22.93 ms full / cached. The 100k HTTP benchmark
+passed twelve warm edit comparisons (median 19.56 ms, max 29.58 ms).
+Its first launch was blocked by an already-existing demo directory;
+rerunning with a new child directory completed normally. These are
+local Linux tests, not live VCLI/OA/Windows validation.
