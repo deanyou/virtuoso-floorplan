@@ -39,6 +39,8 @@ def score(data, rounds=5, samples=200, p99_limit=50.0, regression_pct=0.0):
             raise ValueError(f"{key}: missing, duplicate or unordered rounds")
         pooled = []
         for r in runs:
+            if r.get("diagnosticOnly") or r.get("deferredEvidence"):
+                raise ValueError(f"{key}: diagnostic-only session cannot be scored")
             values = r["timings"]
             if not isinstance(values, list) or len(values) != samples or not all(finite(v) and v >= 0 for v in values):
                 raise ValueError(f"{key}: invalid sample count or timing")

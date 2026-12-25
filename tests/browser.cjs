@@ -4,7 +4,7 @@ const { spawn, execFileSync } = require("node:child_process");
 const fs = require("node:fs"), os = require("node:os"), path = require("node:path");
 const { once } = require("node:events"), readline = require("node:readline");
 const { chromium } = require("playwright");
-const root = path.resolve(__dirname, "../plugins/virtuoso-floorplan"), python = process.env.PYTHON || "python";
+const root = path.resolve(process.env.FLOORPLAN_PLUGIN_ROOT || path.join(__dirname,"../plugins/virtuoso-floorplan")), python = process.env.PYTHON || "python";
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "floorplan-ui-")), work = path.join(tmp, "demo");
 const env = { ...process.env, PYTHONUTF8: "1", FLOORPLAN_CHAT_ID: "browser-regression", FLOORPLAN_AGENT_NAME: "AI" };
 const cmd = (name, ...args) => execFileSync(python, ["-B", path.join(root, "scripts", name), ...args], { env, encoding: "utf8" });
@@ -61,6 +61,11 @@ async function main() {
     const file = path.join(work,"dist/routing-plan.js");
     const saved = fs.readFileSync(file,"utf8");
     const frames = [];
+    const bodyDetail=process.env.FLOORPLAN_DIAG_BODY==="1";
+    const deferEvidence=process.env.FLOORPLAN_DEFER_EVIDENCE==="1";
+    assert.ok(!deferEvidence || (large&&bodyDetail),"deferred evidence is diagnostic-only");
+    const bodyProbe=bodyDetail?require("./body_timing.cjs"):null;
+    const bodyTimings=[];
     page.on("response", response => {
       if(!response.url().endsWith("/api/wire-preview"))return;
       const request=response.request();
@@ -73,9 +78,28 @@ async function main() {
         edit={token:buf.toString("hex",4,20),base:buf.readUInt32LE(20),
           coords:[0,1,2,3].map(i=>buf.readDoubleLE(24+i*8))};
       } else edit=request.postDataJSON();
-      if(!edit.warm && response.ok())frames.push({edit,binary,
-        serverMs:Number(response.headers()["server-timing"].split("dur=")[1]),
-        summary:JSON.parse(response.headers()["x-floorplan-preview"]),result:response.json()});
+      if(!edit.warm && response.ok()) {
+        const frame={edit,binary,
+          serverMs:Number(response.headers()["server-timing"].split("dur=")[1]),
+          summary:JSON.parse(response.headers()["x-floorplan-preview"])};
+        if(!bodyProbe)frame.result=response.json();
+        else {
+          const header=response.headers()["content-length"];
+          const body=frame.body={responseAt:performance.now(),bytes:header===undefined?null:Number(header)};
+          let result;
+          const read=()=>result??=(async()=>{
+            body.start=performance.now();
+            try {return await response.json();}
+            finally {body.end=performance.now();}
+          })();
+          // The scored path above is unchanged. This optional experiment
+          // moves the independent evidence retrieval outside the timer,
+          // while still reading and comparing every warm full report.
+          Object.defineProperty(frame,"result",{get:read});
+          if(!deferEvidence)read();
+        }
+        frames.push(frame);
+      }
     });
     const wire = page.locator("#svg [data-wire-layer=M4]").first();
     const box = await wire.boundingBox();
@@ -118,6 +142,8 @@ async function main() {
     assert.deepEqual(frame.report,require(path.join(root,"scripts/check_routing.js")).auditWorkspace(copy));
     assert.equal(fs.readFileSync(file,"utf8"),saved);
     const timings=[],serverMs=[];
+    const loopProbe=process.env.FLOORPLAN_DIAG_DRIVER==="1"?require("./driver_loop.cjs").probe():null;
+    const loopCalls=[];
     const traceAck=process.env.FLOORPLAN_TRACE_ACK==="1";
     const ackProbe=traceAck?require("./input_ack.cjs"):null;
     const traceFrame=process.env.FLOORPLAN_TRACE_FRAME==="1";
@@ -200,7 +226,7 @@ async function main() {
     },Boolean(trace));
     const scheduler=process.env.FLOORPLAN_SCHED==="1"
       ? await require("./scheduling.cjs").scheduler(browser) : null;
-    const scheduling=scheduler && {roles:scheduler.roles,dispatch:[],endToEnd:[]};
+    const scheduling=scheduler && {roles:scheduler.roles,affinity:scheduler.affinity,dispatch:[],endToEnd:[]};
     // Match the in-page event sequence to driver calls without adding
     // any protocol round trips inside a timed gesture.
     const inputDetail=process.env.FLOORPLAN_DIAG_INPUT==="1";
@@ -239,6 +265,7 @@ async function main() {
       await page.keyboard.down("Shift");
       await page.mouse.down();
       const before=scheduler?.sample();
+      const loopBefore=loopProbe?.before();
       const begin=performance.now();
       await page.mouse.move(cx+16+(step%12),cy);
       const moved=performance.now();
@@ -263,6 +290,7 @@ async function main() {
         });
       }),{index:step,tracing:traceFrame}):await paint();
       const end=performance.now();
+      if(loopProbe)loopCalls.push({begin,moved,released,end,elu:loopProbe.after(loopBefore)});
       if(scheduler) {
         const finished=scheduler.sample();
         scheduling.dispatch.push(scheduler.diff(before,dispatched));
@@ -281,6 +309,7 @@ async function main() {
       assert.ok(Number.isFinite(last.serverMs));
       serverMs.push(last.serverMs);
       const current=await last.result;
+      if(bodyProbe)bodyTimings.push(bodyProbe.analyse(last.body,{begin,moved,released,observed,end}));
       checkSummary(last,current);
       assert.ok(current.reused);
       assert.equal(current.seq,1);
@@ -288,6 +317,7 @@ async function main() {
       previous=current;
       samples.push({n,last,current});
     }
+    const driverLoop=loopProbe?await loopProbe.finish(loopCalls):undefined;
     const rendererGcMs=[],pointerHandlerMs=[];
     let acknowledgements,frameTrace,driverClock;
     if(trace) {
@@ -353,7 +383,9 @@ async function main() {
       assert.equal(previous.report.connectivityBackend,"rust");
       const profiles=samples.map(s=>s.current.profile).filter(Boolean);
       if(process.env.FLOORPLAN_PROFILE==="1")assert.equal(profiles.length,count);
-      console.log(JSON.stringify({wireInputs,acknowledgements,frameTrace,driverClock,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
+      const diagnosticOnly=Boolean(loopProbe||bodyProbe||trace||scheduler||inputDetail||frameDetail||process.env.FLOORPLAN_PROFILE==="1");
+      console.log(JSON.stringify({diagnosticOnly,bodyTimings:bodyProbe?bodyTimings:undefined,
+        deferredEvidence:bodyProbe?deferEvidence:undefined,driverLoop,wireInputs,acknowledgements,frameTrace,driverClock,scheduling,pointerHandlerMs,rendererGcMs,profiles,frameWaits,dispatchMs,moveMs,releaseMs,keyUpMs,inputQueueMs,awaitMs,paintMs,unique:oracle.size,rawSamples,presentationMs,serverMs,auditMs,renderReady,indexHit:frame.indexHit,load:loaded-start,overlay:overlay-loaded,firstMs,timings,
         visible:await page.locator("#svg [data-wire-layer]").count(),backend:previous.report.connectivityBackend}));
       assert.deepEqual(errors,[]);
       return;

@@ -1189,3 +1189,195 @@ code. Do not interpret the cross-session difference as a product change.
 The gate returns measured failure (exit 1, not invalid evidence) on
 both this trial and the previous capture replay. No live Cadence,
 Windows or physical screen validation was performed.
+
+### Role-partitioned replay, direct-transform trial and evidence-read diagnosis
+
+#### Reproducible Linux role affinity
+
+The benchmark runner now uses one harness for both product checkouts
+(`FLOORPLAN_PLUGIN_ROOT` selects the product), one locked release binary,
+and one Chromium executable. It records revision, app content hash,
+core/harness hash, browser version, CPU masks and session order in a
+manifest. It refuses to reuse an output directory or enable trace,
+profiling or deferred-evidence modes in the scored replay.
+
+For example, on a Linux host with CPUs 0–8 available:
+
+```sh
+FLOORPLAN_DRIVER_CPUS=0-1 FLOORPLAN_BROWSER_CPUS=2-5 FLOORPLAN_SERVER_CPUS=6-8 \
+  bash benchmarks/run_drag_replay.sh BASELINE_REPO CANDIDATE_REPO CORE_BIN CHROMIUM_BIN NEW_OUTPUT_DIR
+python benchmarks/collect_drag_replay.py NEW_OUTPUT_DIR replay.json --candidate-label trial
+python benchmarks/drag_latency_gate.py replay.json
+```
+
+The optional disjoint masks are validated against the process's allowed CPU
+set. The role wrappers use taskset for Chromium and Python (the latter
+includes its Node/Rust children), and taskset for the Playwright driver.
+Omit all three masks to retain the original unrestricted scheduling.
+This is affinity, **not exclusive CPU reservation**; other host processes
+can still run on those CPUs. The collector checks all 200 samples of every
+metric in each session and rejects scored output without the explicit
+non-diagnostic marker. The gate also rejects records explicitly marked
+diagnostic or deferred evidence.
+
+#### Direct transform trial (baseline e3e7818)
+
+Hypothesis: applying the ghost's compositor-only transform directly in
+the input task can remove the application-owned rAF callback and its
+dependency on the next frame. The trial skipped redundant identical
+positions, computed database coordinate offsets once, started the original
+read-only audit, applied the transform without reading layout, and
+invalidated an old verdict immediately. The original request sequencing,
+pointer capture, report parity, and complete evidence retrieval were
+unchanged. Both standard browser modes passed the trial's regression
+that held application rAF callbacks and checked that live and final ghost
+coordinates updated immediately without cancellation. This tests the DOM
+transform, not physical pixel presentation.
+
+The scored replay used the 0–1 / 2–5 / 6–8 role partition for both versions,
+Chrome for Testing headless shell 151.0.7922.34 and the same locked Rust
+1.101.0 release binary. The original endpoint-to-endpoint timer and eager
+Playwright evidence retrieval remained in place. Five alternating
+200-drag sessions per version completed without concurrent regression
+suites, adding 100,000 synthetic wires to the demo (1,034 visible
+rectangles). Each session compared all warm reports and summary headers
+to the independent full audit for its 12 unique edits and checked that
+source plan bytes were unchanged: 2,000/2,000 reports matched. No cutoff,
+outlier removal or time substitution.
+
+| Pooled metric in ms | Baseline | Direct transform trial |
+|---|---:|---:|
+| E2E P50 | 63.429 | 62.593 |
+| E2E P95 | 121.330 | 133.927 |
+| E2E P99 | 228.335 | 255.315 |
+| E2E P99.9 | 306.804 | 380.974 |
+| E2E maximum | 372.678 | 598.272 |
+| At most 50 ms | 140/1000 | 169/1000 |
+| Input dispatch P99 | 127.438 | 164.280 |
+| Driver move P99 | 85.030 | 128.581 |
+| Two-frame wait P99 | 51.906 | 83.074 |
+| Browser presentation P99 | 111.600 | 132.100 |
+| Server timing P99 | 35.479 | 49.212 |
+
+Nearest-rank P99 / maximum per session (ms):
+
+| Round | Baseline | Trial |
+|---:|---:|---:|
+| 1 | 151.180 / 180.982 | 200.189 / 261.039 |
+| 2 | 220.633 / 246.902 | 252.348 / 294.987 |
+| 3 | 153.497 / 244.030 | 245.837 / 380.974 |
+| 4 | 248.396 / 305.597 | 191.108 / 306.891 |
+| 5 | 276.575 / 372.678 | 316.105 / 598.272 |
+
+The median fell 1.32% but the P99 rose 11.82%, the P99.9 rose 24.18%,
+and the maximum rose 60.53%. All four gate conditions failed, including
+the absolute 50 ms target. The longest retained-baseline sample
+(round 5, sample 63) took 372.68 ms, including 299.54 ms waiting for the
+verdict after input release; browser presentation was already 46.4 ms
+from input, and server work was 12.67 ms. The trial's longest sample
+(round 5, sample 20) spent 545.69 ms in the driver mouse move alone.
+This does not prove a single cause of the difference.
+
+**Reject the direct-transform trial.** It is not enabled in the final
+PR revision; preserve the code patch under
+[direct-preview-transform.patch](experiments/direct-preview-transform.patch).
+The scored arrays and manifest are in
+[chromium-direct-replay.json](results/chromium-direct-replay.json).
+The retained baseline's pooled tail is lower than the preceding
+unpartitioned replay's tail, but the host/session is different; this is
+not an estimate of a causal speedup from affinity.
+
+#### Driver-side evidence retrieval, scheduling and GC
+
+Separate diagnostics (100 continuous drags per case, independent full
+report parity and unchanged source) enabled scheduler, frame, ACK and
+body-read probes. None enter the scored data. The original product's
+unrestricted and role-partitioned eager reads were followed by a
+partitioned deferred-read diagnostic, a partitioned eager direct-transform
+trial, and an additional retained-product driver-GC diagnostic.
+
+`FLOORPLAN_DIAG_BODY=1` timestamps independent Playwright response-body
+retrieval, includes payload length when available, and computes wall-clock
+overlap with movement, dispatch, verdict and two-frame stages.
+`FLOORPLAN_DEFER_EVIDENCE=1` is allowed only on the large diagnostic path:
+the independent full body is read immediately **after** the existing timer,
+and is still checked against the full audit on every warm sample before the
+next gesture. This deliberately changes the diagnostic workload, not the
+product, and can never be scored by the runner/collector/gate. It does not
+cancel the HTTP response or skip verification.
+
+`FLOORPLAN_DIAG_DRIVER=1` additionally observes Node GC entries and
+event-loop utilization (active/idle **wall** time). GC intervals are clipped
+to each driver interval and overlapping GC intervals are unioned. Unsupported
+GC observation is null, not zero. This is also opt-in and diagnostic-only.
+The scored harness retained the original eager retrieval; the later
+diagnostic-only scheduler/GC additions do not add any CDP calls inside the
+scored timer.
+
+The process-affinity snapshots verified that the unrestricted driver and
+Chromium threads had masks 0–8 while in the partitioned diagnostics, the
+driver had mask 0–1 and browser, renderer, compositor, GPU and Viz threads
+all had mask 2–5. The Python/worker wrapper assigned 6–8. This is not
+exclusive isolation.
+
+| Separate 100-drag diagnostic | E2E P50 / P99 / max (ms) | Driver move P99 / max (ms) | Body overlap with move / E2E (samples) | ACK / rAF / clock matches |
+|---|---:|---:|---:|---:|
+| Retained, unrestricted eager | 68.04 / 200.67 / 231.28 | 123.07 / 137.99 | 55 / 100 | 98 / 100 / 98 |
+| Retained, partitioned eager | 63.35 / 188.15 / 340.92 | 95.99 / 271.40 | 59 / 100 | 99 / 100 / 99 |
+| Retained, partitioned deferred | 74.30 / 292.68 / 315.45 | 87.54 / 122.81 | 0 / 0 | 100 / 100 / 100 |
+| Direct trial, partitioned eager | 65.00 / 134.44 / 161.11 | 57.08 / 75.25 | 56 / 100 | 100 / 100 / 100 |
+| Retained, partitioned eager + GC | 73.03 / 194.48 / 292.73 | 138.64 / 176.01 | 46 / 100 | 99 / 100 / 99 |
+
+All 500 diagnostic warm reports and summary headers passed independent
+full parity. Missing ACK/clock chains were preserved as null and did not
+affect correctness validation. The trace includes additional scheduler
+sampling during these diagnostic gestures; their timings should not be
+compared to the uninstrumented scored table.
+
+* Driver end-to-end runnable wait median fell from 1.145 ms (unrestricted)
+  to 0.010 ms (partitioned eager). Its maximum still rose from 9.374 to
+  11.512 ms. The driver move P99 fell in this single comparison, but the
+  maximum and browser presentation maximum rose. The sample sets do not
+  establish affinity as a general product speedup.
+* In the partitioned eager diagnostic, 11,179-byte independent reports
+  overlapped the move interval in 59/100 samples and the E2E interval in
+  100/100 samples. Deferred mode eliminated both overlaps in 100/100
+  samples and reduced move maximum, but **worsened E2E P99**. This does
+  not support changing the original scoring method or claiming a
+  consistent latency reduction from deferred retrieval.
+* The partitioned eager sample 53 took 271.40 ms for the driver move.
+  Send-to-ACK was 12.162 ms; the calibrated **post-ACK interval was
+  244.37–245.72 ms**. The independent body read had **zero overlap with
+  that move**, starting later. Driver main-thread CPU was 222.03 ms
+  and runnable wait 11.51 ms over the complete dispatch interval;
+  renderer and compositor CPU/scheduling counters overlapped it. These
+  intervals cannot be added as sequential stages and don't identify
+  which event-loop tasks consumed the CPU.
+* In the separate retained-product driver-GC run the observer was
+  supported, 100/100 gesture intervals were valid, and **zero observed
+  Node GC intervals overlapped** movement, dispatch or E2E. Event-loop
+  active wall time median/max were 17.19/82.46 ms. The slowest move
+  (176.01 ms) had a calibrated 93.61–94.76 ms pre-send and
+  37.47–38.62 ms post-ACK interval, no overlapping GC or body read.
+  This is evidence against attributing these particular stalls to GC
+  or body parsing, not proof that GC cannot affect other workloads.
+
+The next step is to profile driver CPU/protocol queues on a dedicated
+host with reserved cores, with the unmodified original timer still
+retained. A physical browser presentation measurement is not available
+here. The raw diagnostic timing, clock, scheduler and body arrays are in
+[chromium-body-affinity-diagnostics.json](results/chromium-body-affinity-diagnostics.json)
+and [chromium-driver-loop-diagnostics.json](results/chromium-driver-loop-diagnostics.json).
+
+Final retained-tree Linux regression (same host, after restoring the product
+source): locked release build passed; `cargo test --all-targets --locked`
+passed all 3 tests; pytest passed 62 tests in each native and default
+configuration (one dependency deprecation warning each); full Chromium
+browser regression passed in both configurations; local Linux VCLI Router →
+executor boundary → Verify E2E passed. Workspace batch and published demo
+smoke passed; 100k HTTP benchmark passed with 12 local HTTP samples (median
+44.63 ms, maximum 61.94 ms), six local edits, and unchanged report digest
+`0ff281ea5479d4801787619f0cde2be4c30932fe00a481708caa1ee9449f8c01`.
+These HTTP samples are not browser gesture latency. The scored trial failed
+all four latency gates and is not enabled. No Windows, Cadence/OA live or
+physical-screen verification was performed in this environment.

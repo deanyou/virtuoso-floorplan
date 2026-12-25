@@ -221,3 +221,47 @@ def test_driver_clock_brackets():
       assert.equal(calibrate([events[0],{...events[1],ts:1105000}],probes),null);
       assert.equal(calibrate(events.slice(0,1),probes),null);
     """], cwd=ROOT, check=True)
+
+
+def test_body_read_intervals():
+    subprocess.run(["node", "-e", """
+      const assert=require('node:assert/strict');
+      const {analyse}=require('./tests/body_timing.cjs');
+      const g={begin:10,moved:20,released:30,observed:40,end:60};
+      assert.deepEqual(analyse({responseAt:15,start:17,end:45,bytes:500},g),
+        {durationMs:28,queueMs:2,moveOverlapMs:3,dispatchOverlapMs:13,
+          verdictOverlapMs:10,frameOverlapMs:5,e2eOverlapMs:28,bytes:500});
+      assert.deepEqual(analyse({responseAt:20,start:61,end:66},g),
+        {durationMs:5,queueMs:41,moveOverlapMs:0,dispatchOverlapMs:0,
+          verdictOverlapMs:0,frameOverlapMs:0,e2eOverlapMs:0,bytes:null});
+      assert.equal(analyse({responseAt:20,start:19,end:22},g),null);
+      assert.equal(analyse({responseAt:20,start:21,end:22},{...g,moved:5}),null);
+    """], cwd=ROOT, check=True)
+
+
+def test_scheduler_affinity_status():
+    subprocess.run(["node", "-e", """
+      const assert=require('node:assert/strict');
+      const {affinityFromStatus}=require('./tests/scheduling.cjs');
+      assert.equal(affinityFromStatus('Name: node\\nCpus_allowed_list:\\t0-1,4\\nThreads: 8'),'0-1,4');
+      assert.equal(affinityFromStatus(null),null);
+      assert.equal(affinityFromStatus('Cpus_allowed_list:\\nThreads: 8'),null);
+    """], cwd=ROOT, check=True)
+
+
+def test_driver_loop_gc_overlap():
+    subprocess.run(["node", "-e", """
+      const assert=require('node:assert/strict');
+      const {gcOverlap,analyse}=require('./tests/driver_loop.cjs');
+      const entries=[{startTime:5,duration:10},{startTime:14,duration:10},
+                     {startTime:30,duration:5},{startTime:100,duration:2}];
+      assert.deepEqual(gcOverlap(entries,10,20),{ms:10,count:2});
+      const calls=[{begin:10,moved:20,released:25,end:40,elu:{active:2,idle:28,utilization:2/30}}];
+      const sample=analyse(entries,calls,true).samples[0];
+      assert.deepEqual(sample.moveGc,{ms:10,count:2});
+      assert.deepEqual(sample.dispatchGc,{ms:14,count:2});
+      assert.deepEqual(sample.e2eGc,{ms:19,count:3});
+      assert.equal(sample.elu.activeMs,2);
+      assert.equal(analyse([],calls,false).samples[0].e2eGc,null);
+      assert.equal(analyse([], [{begin:10,moved:5,released:25,end:40}],true).matched,0);
+    """], cwd=ROOT, check=True)

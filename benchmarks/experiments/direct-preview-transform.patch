@@ -1,0 +1,67 @@
+diff --git a/plugins/virtuoso-floorplan/web/app.js b/plugins/virtuoso-floorplan/web/app.js
+index d62fd41..f0693c2 100644
+--- a/plugins/virtuoso-floorplan/web/app.js
++++ b/plugins/virtuoso-floorplan/web/app.js
+@@ -722,7 +722,6 @@
+     const p=preview;
+     preview=null;
+     if(p.pid!==null && p.wire.hasPointerCapture(p.pid))p.wire.releasePointerCapture(p.pid);
+-    if(p.paint!=null)cancelAnimationFrame(p.paint);
+     p.overlay.remove();
+     p.status.remove();
+   }
+@@ -822,34 +821,20 @@
+     p.pending=true;
+     p.status.textContent="只读预览 · 检查中…";
+   }
+-  function moveWire(ev,final=false) {
++  function moveWire(ev) {
+     const p=preview;
+     const dx=ev.clientX-p.x,dy=ev.clientY-p.y;
+-    const changed=dx!==p.dx || dy!==p.dy;
+-    if(changed){p.dx=dx;p.dy=dy;}
+-    if(final && !changed && p.paint==null)return;
+-    if(final) {
+-      // Release must leave the ghost at the final coordinates even if the
+-      // previous raw sample already queued a transform for the next frame.
+-      if(p.paint!=null)cancelAnimationFrame(p.paint);
+-      p.paint=null;
+-      if(!changed && p.busy && !p.pending)showPending(p);
+-      p.ghost.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
+-    } else if(changed && p.paint==null) {
+-      p.paint=requestAnimationFrame(()=>{
+-        p.paint=null;
+-        if(preview!==p)return;
+-        p.ghost.style.transform="translate3d("+p.dx+"px,"+p.dy+"px,0)";
+-        if(p.busy && !p.pending)showPending(p);
+-      });
+-    }
+-    if(!changed)return;
+-    p.next=p.seg.slice(2,6).map((v,i)=>v+(i%2?dy:dx)/p.scale);
+-    // Start the request before touching label layout. A fast first
+-    // response can replace the hint directly. Never leave an old verdict
+-    // visible for changed coordinates, even if the next frame is delayed.
++    if(dx===p.dx && dy===p.dy)return;
++    p.dx=dx;p.dy=dy;
++    const sx=dx/p.scale,sy=dy/p.scale;
++    p.next=[p.seg[2]+sx,p.seg[3]+sy,p.seg[4]+sx,p.seg[5]+sy];
++    // Start the read-only audit before touching the presentation surface.
++    // Apply the compositor-only transform in the input task. No main
++    // thread requestAnimationFrame callback is required, and the browser
++    // can still coalesce style updates before presenting a frame.
+     auditMove(p);
+-    if(!p.pending && (final || p.status.firstElementChild))showPending(p);
++    p.ghost.style.transform="translate3d("+dx+"px,"+dy+"px,0)";
++    if(!p.pending)showPending(p);
+   }
+   svg.addEventListener("pointerdown",ev=>{
+     if(ev.button!==0 || drag)return;
+@@ -895,7 +880,7 @@
+   });
+   svg.addEventListener("pointerup",ev=>{
+     if(preview?.pid===ev.pointerId){
+-      moveWire(ev,true);
++      moveWire(ev);
+       preview.pid=null;
+       if(!preview.dx && !preview.dy)clearPreview();
+     }

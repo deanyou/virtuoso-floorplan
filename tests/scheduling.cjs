@@ -8,6 +8,9 @@ function read(file) {
   catch {return null;}
 }
 
+function affinityFromStatus(status) {
+  return status?.match(/^Cpus_allowed_list:[ 	]*([0-9,-]+)[ 	]*$/m)?.[1]??null;
+}
 function sample(thread) {
   const fields=read(thread.path+"/schedstat")?.split(/\s+/).map(Number);
   return fields?.length===3 && fields.every(Number.isSafeInteger) ? fields : null;
@@ -42,8 +45,9 @@ async function scheduler(browser) {
   }
   return {
     roles:threads.map(t=>t.role),
+    affinity:threads.map(t=>affinityFromStatus(read(t.path+"/status"))),
     sample:()=>threads.map(sample),
     diff:(a,b)=>a.map((v,i)=>delta(v,b[i]))
   };
 }
-module.exports={scheduler,delta};
+module.exports={scheduler,delta,affinityFromStatus};
